@@ -1,0 +1,886 @@
+package com.harness.subtitlelite
+
+import android.Manifest
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+
+class CaptureService : Service() {
+    private enum class Phase { IDLE, STARTING, RECORDING, STOPPING, STOPPED, FAILED }
+
+    internal enum class RecognitionPhase { IDLE, CAPTURE_ONLY, LOADING, READY, FALLBACK, STOPPED }
+
+    internal data class Recognition(
+        val phase: RecognitionPhase = RecognitionPhase.IDLE,
+        val detail: String = "",
+        val partial: String = "",
+        val finalized: String = "",
+        val firstPartialMs: Long? = null
+    )
+
+    private class CloudEvent(val seq:Long, val text:String, val done:Boolean)
+
+    private class Session(val withRecognition: Boolean) {
+        @Volatile var stopRequested = false
+        @Volatile var wavRequested = false
+        @Volatile var rms = -1
+        @Volatile var peak = -1
+        @Volatile var rate = 0
+        // 采集线程只发布不可变快照；字幕不经 Intent、日志或持久化存储。
+        @Volatile var recognition = initialRecognition(withRecognition)
+        @Volatile var translation = ""
+        @Volatile var translationStatus = ""
+        @Volatile var seq = 0L
+        @Volatile var transport: CloudTransport? = null
+        var config = TranslationConfig(0,0)
+        var hasLocal = false
+        var refine = false
+        var lastFinalAt = 0L
+        val response = AtomicReference<CloudEvent?>(null)
+    }
+
+    // 计时起点是 AudioRecord 已启动；这里不测量标注出词时刻或屏幕呈现时刻。
+    private class RecognitionStats(val recordingStartedAt: Long) {
+        var partialCount = 0L
+        var finalCount = 0L
+        var lastEventMs: Long? = null
+        private var reportAt = recordingStartedAt + ASR_STATS_INTERVAL_MS
+
+        fun logIfDue(now: Long) {
+            if (now < reportAt) return
+            log("asr.progress", now)
+            reportAt = now + ASR_STATS_INTERVAL_MS
+        }
+
+        fun log(event: String, now: Long) {
+            DebugLog.event(event, "capture_elapsed_ms=${now - recordingStartedAt} " +
+                "partial_events=$partialCount final_events=$finalCount last_event_elapsed_ms=${lastEventMs ?: "none"}")
+        }
+    }
+
+    internal class Status(
+        val detail: String,
+        val busy: Boolean,
+        val canStop: Boolean,
+        val recording: Boolean,
+        val rms: Int,
+        val peakRms: Int,
+        val sampleRate: Int,
+        val saving: Boolean,
+        val exportDetail: String,
+        val recognition: Recognition,
+        val translation: String,
+        val translationStatus: String
+    )
+
+    companion object {
+        private const val TAG = "SubtitleLite"
+        private const val START = "com.harness.subtitlelite.START"
+        private const val STOP = "com.harness.subtitlelite.STOP"
+        private const val RESULT = "result"
+        private const val TOKEN = "token"
+        private const val WITH_RECOGNITION = "withRecognition"
+        private const val STOP_KEY = "stopKey"
+        private const val CHANNEL = "capture"
+        private const val NOTIFICATION_ID = 1
+        private const val NOTIFICATION_CHECK_MS = 500L
+        private const val CHUNK_MS = 30
+        private const val WAV_NAME = "capture-last-10s.wav"
+        private const val WAV_HEADER_BYTES = 44
+        private const val MAX_ASR_EVENTS_PER_CHUNK = 8
+        private const val ASR_STATS_INTERVAL_MS = 5000L
+        private const val MAX_CAPTION_UNITS = 2000
+
+        // 生命周期和全局状态由主线程维护；采集线程只发布当前 Session 的易变字段。
+        private var active: CaptureService? = null
+        private var phase = Phase.IDLE
+        private var detail = "未开始"
+        private var lastPeak = -1
+        private var exportBusy = false
+        private var exportDetail = ""
+        private var inactiveRecognition = Recognition()
+
+        private fun initialRecognition(withRecognition: Boolean): Recognition = if (withRecognition) {
+            Recognition(RecognitionPhase.LOADING, "正在准备端侧模型…")
+        } else {
+            Recognition(RecognitionPhase.CAPTURE_ONLY, "仅采集，本次不识别。")
+        }
+
+        internal fun state(): Status {
+            val job = active?.session
+            val canStop = phase == Phase.STARTING || phase == Phase.RECORDING
+            return Status(
+                detail = detail,
+                busy = canStop || phase == Phase.STOPPING,
+                canStop = canStop,
+                recording = phase == Phase.RECORDING,
+                rms = job?.rms ?: -1,
+                peakRms = job?.peak ?: lastPeak,
+                sampleRate = job?.rate ?: 0,
+                saving = exportBusy,
+                exportDetail = exportDetail,
+                recognition = job?.recognition ?: inactiveRecognition,
+                translation = job?.translation.orEmpty(),
+                translationStatus = job?.translationStatus.orEmpty()
+            )
+        }
+
+        internal fun notificationsVisible(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) return false
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+            if (!manager.areNotificationsEnabled()) return false
+            val channel = manager.getNotificationChannel(CHANNEL)
+            return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
+        }
+
+        internal fun requestStart(context: Context, result: Int, token: Intent, withRecognition: Boolean) {
+            if (state().busy) return
+            lastPeak = -1
+            inactiveRecognition = initialRecognition(withRecognition)
+            DebugLog.event("capture.requested", "recognition=$withRecognition")
+            setStatus(Phase.STARTING, "正在启动")
+            val start = Intent(context, CaptureService::class.java).setAction(START)
+                .putExtra(RESULT, result).putExtra(TOKEN, token)
+                .putExtra(WITH_RECOGNITION, withRecognition)
+            try {
+                context.startForegroundService(start)
+            } catch (failure: RuntimeException) {
+                Log.w(TAG, "无法请求启动前台服务", failure)
+                inactiveRecognition = Recognition()
+                setStatus(Phase.FAILED, "系统拒绝启动前台服务，请从应用重新授权。")
+            }
+        }
+
+        internal fun requestStop() {
+            val current = active
+            if (current != null) {
+                current.beginStop("已停止：用户停止。")
+            } else if (phase == Phase.STARTING) {
+                // 启动请求已经入队；服务启动后不能再使用这次授权。
+                setStatus(Phase.STOPPING, "正在取消启动")
+            }
+        }
+
+        internal fun requestWav() {
+            if (!BuildConfig.DEBUG || phase != Phase.RECORDING || exportBusy) return
+            val job = active?.session ?: return
+            if (job.rms < 0) return
+            exportBusy = true
+            exportDetail = "正在保存调试 WAV…"
+            job.wavRequested = true
+        }
+
+        private fun setStatus(newPhase: Phase, newDetail: String) {
+            DebugLog.event("capture.state", "phase=$newPhase reason=$newDetail")
+            phase = newPhase
+            detail = newDetail
+        }
+
+        private fun setExportResult(result: String) {
+            DebugLog.event("capture.wav_result", result)
+            exportBusy = false
+            exportDetail = result
+        }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var session: Session? = null
+    private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var foreground = false
+    private var destroyed = false
+    private var stopDetail: String? = null
+    private var stopFailed = false
+    private var stopKey: String? = null
+    private var overlay: SubtitleOverlay? = null
+    private val drawCaptions = object: Runnable {
+        override fun run() {
+            val job = session ?: return
+            if (active !== this@CaptureService || job.stopRequested || !job.withRecognition) return
+            val r = job.recognition
+            if (r.phase == RecognitionPhase.READY) {
+                overlay?.render(r.partial, r.finalized, job.translation)
+            }
+            main.postDelayed(this, 50L)
+        }
+    }
+
+    private fun closeOverlay() {
+        main.removeCallbacks(drawCaptions)
+        overlay?.close()
+        overlay = null
+    }
+
+    private val verifyNotification = object : Runnable {
+        override fun run() {
+            if (active !== this@CaptureService || session?.stopRequested != false) return
+            if (!notificationsVisible(this@CaptureService)) {
+                beginStop("已停止：采集通知被关闭。")
+                return
+            }
+            main.postDelayed(this, NOTIFICATION_CHECK_MS)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            STOP -> {
+                val key = stopKey
+                if (active === this && key != null && key == intent.getStringExtra(STOP_KEY)) {
+                    beginStop("已停止：用户从通知停止。")
+                } else if (active == null && phase != Phase.STARTING && phase != Phase.STOPPING) {
+                    stopSelf(startId)
+                }
+            }
+            START -> if (active == null) startCapture(intent)
+            else -> if (active == null && phase != Phase.STARTING && phase != Phase.STOPPING) stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startCapture(intent: Intent) {
+        val cancelled = phase == Phase.STOPPING
+        active = this
+        // 进程中允许重用尚未销毁的 Service 实例；停止状态必须属于当前会话。
+        stopDetail = null
+        stopFailed = false
+        try {
+            // Android 14+ 要求先提升为 mediaProjection 前台服务，再取得投影对象。
+            val key = UUID.randomUUID().toString()
+            stopKey = key
+            showForegroundNotification(key)
+            if (cancelled) {
+                beginStop("已停止：用户取消启动。")
+                return
+            }
+            if (!notificationsVisible(this) ||
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            ) {
+                beginStop("启动失败：录音或采集通知权限已关闭。", failed = true)
+                return
+            }
+            val result = intent.getIntExtra(RESULT, Activity.RESULT_CANCELED)
+            val token = extractToken(intent)
+            intent.removeExtra(TOKEN)
+            if (result != Activity.RESULT_OK || token == null) {
+                beginStop("启动失败：缺少本次系统投屏授权。", failed = true)
+                return
+            }
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            if (manager == null) {
+                beginStop("启动失败：设备没有提供系统投屏服务。", failed = true)
+                return
+            }
+            val authorized = manager.getMediaProjection(result, token)
+            if (authorized == null) {
+                beginStop("启动失败：系统未提供投屏授权。", failed = true)
+                return
+            }
+            projection = authorized
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (active === this@CaptureService && projection === authorized) {
+                        beginStop("已停止：系统投屏授权已撤销。")
+                    }
+                }
+            }
+            projectionCallback = callback
+            authorized.registerCallback(callback, main)
+            val config = AudioPlaybackCaptureConfiguration.Builder(authorized)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+            val next = Session(intent.getBooleanExtra(WITH_RECOGNITION, false))
+            Thread({ capture(next, config) }, "SubtitleLite-capture").start()
+            session = next
+            if (next.withRecognition) {
+                overlay = SubtitleOverlay(this)
+                main.post(drawCaptions)
+            }
+            main.postDelayed(verifyNotification, NOTIFICATION_CHECK_MS)
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "投屏或前台服务启动失败", failure)
+            beginStop("启动失败：系统拒绝前台服务或投屏，请重新授权。", failed = true)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractToken(intent: Intent): Intent? = if (Build.VERSION.SDK_INT >= 33) {
+        intent.getParcelableExtra(TOKEN, Intent::class.java)
+    } else {
+        intent.getParcelableExtra<Intent>(TOKEN)
+    }
+
+    private fun showForegroundNotification(key: String) {
+        val manager = checkNotNull(getSystemService(NotificationManager::class.java)) {
+            "NotificationManager unavailable"
+        }
+        val channel = NotificationChannel(CHANNEL, "播放音频采集", NotificationManager.IMPORTANCE_LOW)
+        channel.description = "采集其他应用允许捕获的播放音频时显示"
+        manager.createNotificationChannel(channel)
+
+        val piFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val openApp = PendingIntent.getActivity(this, 1, open, piFlags)
+        val stopIntent = Intent(this, CaptureService::class.java).setAction(STOP)
+            .setIdentifier(key).putExtra(STOP_KEY, key)
+        val stopCapture = PendingIntent.getService(this, 2, stopIntent, piFlags)
+        val builder = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_capture)
+            .setContentTitle("SubtitleLite 正在使用播放音频采集")
+            .setContentText("仅处理允许采集的播放音频，不录麦克风或画面")
+            .setContentIntent(openApp)
+            // 部分系统允许划走 ongoing 通知：把这一操作也视为用户停止。
+            .setDeleteIntent(stopCapture)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .addAction(Notification.Action.Builder(null, "停止采集", stopCapture).build())
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        startForeground(NOTIFICATION_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        foreground = true
+    }
+
+    private fun beginStop(reason: String, failed: Boolean = false) {
+        if (active !== this || stopDetail != null) return
+        stopDetail = reason
+        stopFailed = failed
+        closeOverlay()
+        main.removeCallbacks(verifyNotification)
+        val job = session
+        if (job == null) {
+            finishStop()
+        } else {
+            // 非阻塞读取允许采集线程在读操作之间安全地关闭 AudioRecord。
+            job.stopRequested = true
+            job.transport?.cancel()
+            setStatus(Phase.STOPPING, "正在停止采集")
+        }
+    }
+
+    private fun finishStop() {
+        if (active !== this) return
+        closeOverlay()
+        main.removeCallbacks(verifyNotification)
+        session?.let { lastPeak = it.peak }
+        inactiveRecognition = session?.recognition?.let { state ->
+            when (state.phase) {
+                RecognitionPhase.CAPTURE_ONLY, RecognitionPhase.FALLBACK ->
+                    state.copy(partial = "", finalized = "")
+                else -> Recognition(RecognitionPhase.STOPPED, "本次识别已结束。", firstPartialMs = state.firstPartialMs)
+            }
+        } ?: Recognition()
+        session = null
+        projection?.let { authorized ->
+            try {
+                projectionCallback?.let { authorized.unregisterCallback(it) }
+            } catch (failure: RuntimeException) {
+                Log.w(TAG, "无法注销投屏回调", failure)
+            }
+            try {
+                authorized.stop()
+            } catch (failure: RuntimeException) {
+                Log.w(TAG, "无法停止投屏对象", failure)
+            }
+        }
+        projectionCallback = null
+        projection = null
+        if (foreground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foreground = false
+        }
+        active = null
+        stopKey = null
+        setStatus(if (stopFailed) Phase.FAILED else Phase.STOPPED, stopDetail ?: "已停止")
+        if (!destroyed) stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        beginStop("已停止：应用任务已移除。")
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        destroyed = true
+        beginStop("已停止：系统结束了采集服务。")
+        super.onDestroy()
+    }
+
+    private fun capture(job: Session, config: AudioPlaybackCaptureConfiguration) {
+        var record: AudioRecord? = null
+        var handle = 0L
+        var samples: ShortArray? = null
+        var error: String? = null
+        var stats: RecognitionStats? = null
+        try {
+            if (job.stopRequested) return
+            val modelDirectory = validatedModelDirectory(job)
+            if (modelDirectory != null && !job.stopRequested) {
+                job.config = TranslationSettings.load(this)
+                job.hasLocal = job.config.mode != 0 && ExtraModels.verified(this,false)
+                job.refine = !job.stopRequested && ExtraModels.enabled(this) && ExtraModels.verified(this,true)
+                job.translationStatus = when {
+                    job.config.mode == 0 -> "仅显示原文"
+                    job.config.mode == 2 -> "云端翻译 · 只发送定稿文字"
+                    job.hasLocal -> "端侧翻译已启用 · 等待定稿"
+                    else -> "未安装翻译模型 · 当前只显示原文"
+                }
+                DebugLog.event("mt.config", "mode=${job.config.mode} target=${job.config.target} local=${job.hasLocal} refine=${job.refine}")
+            }
+            var recordingStartedAt = 0L
+            for (rate in intArrayOf(16_000, 48_000)) {
+                if (job.stopRequested) return
+                val candidate = buildRecord(config, rate) ?: continue
+                record = candidate
+                handle = NativeCapture.create(rate)
+                if (handle == 0L) {
+                    error = "启动失败：无法初始化音频处理核心。"
+                    return
+                }
+                if (job.stopRequested) return
+                if (modelDirectory != null && job.recognition.phase != RecognitionPhase.FALLBACK) {
+                    enableRecognition(job, handle, modelDirectory)
+                }
+                if (job.stopRequested) return
+                if (startRecording(candidate)) {
+                    recordingStartedAt = SystemClock.elapsedRealtime()
+                    break
+                }
+                closeRecord(candidate)
+                record = null
+                val released = destroyHandle(handle)
+                handle = 0L
+                if (!released) {
+                    error = "启动失败：无法释放未启动的音频处理核心。"
+                    return
+                }
+            }
+            val source = record
+            if (job.stopRequested) return
+            if (source == null) {
+                error = "启动失败：设备无法以 16 kHz 或 48 kHz 单声道采集播放音频。"
+                return
+            }
+            val rate = source.sampleRate
+            DebugLog.event("capture.format", "input_hz=$rate output_hz=16000 channels=1 chunk_ms=$CHUNK_MS")
+            if (job.recognition.phase == RecognitionPhase.READY) {
+                stats = RecognitionStats(recordingStartedAt)
+            }
+            job.rate = rate
+            val chunk = ShortArray(rate * CHUNK_MS / 1000)
+            samples = chunk
+            main.post {
+                if (session === job && !job.stopRequested) {
+                    setStatus(Phase.RECORDING, "正在采集播放音频")
+                }
+            }
+            var filled = 0
+            var meterAt = SystemClock.elapsedRealtime() + 5000L
+            var windowPeak = 0
+            while (!job.stopRequested) {
+                val count = source.read(chunk, filled, chunk.size - filled, AudioRecord.READ_NON_BLOCKING)
+                if (job.stopRequested) break
+                if (count < 0) {
+                    error = "采集失败：读取播放音频失败（$count）。"
+                    break
+                }
+                filled += count
+                if (filled == chunk.size) {
+                    val value = NativeCapture.push(handle, chunk, filled)
+                    if (value !in 0..32768) {
+                        error = "采集失败：音频处理核心返回无效结果。"
+                        break
+                    }
+                    job.peak = maxOf(job.peak, value)
+                    job.rms = value
+                    if (stats != null && !job.stopRequested && job.recognition.phase == RecognitionPhase.READY) {
+                        pollRecognition(job, handle, stats)
+                        if (BuildConfig.DEBUG) stats.logIfDue(SystemClock.elapsedRealtime())
+                    }
+                    if (BuildConfig.DEBUG) {
+                        windowPeak = maxOf(windowPeak, value)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now >= meterAt) {
+                            DebugLog.event("capture.meter", "window_peak_rms=$windowPeak session_peak_rms=${job.peak}")
+                            meterAt = now + 5000L
+                            windowPeak = 0
+                        }
+                    }
+                    filled = 0
+                } else {
+                    // 分段累积 30 ms 再处理，短睡避免空转。
+                    SystemClock.sleep(5L)
+                }
+                if (BuildConfig.DEBUG && job.wavRequested && !job.stopRequested) {
+                    job.wavRequested = false
+                    snapshotAndSave(handle)
+                }
+            }
+        } catch (failure: LinkageError) {
+            DebugLog.warn("capture.native_error", failure.javaClass.simpleName)
+            Log.e(TAG, "音频处理核心无法加载", failure)
+            error = "采集失败：音频处理核心不可用。"
+        } catch (failure: RuntimeException) {
+            DebugLog.warn("capture.system_error", failure.javaClass.simpleName)
+            Log.w(TAG, "播放音频采集失败", failure)
+            error = "采集失败：系统拒绝或中断了播放音频采集。"
+        } finally {
+            val recordingFinishedAt = SystemClock.elapsedRealtime()
+            job.stopRequested = true
+            job.transport?.cancel()
+            record?.let { closeRecord(it) }
+            stats?.log("asr.summary", recordingFinishedAt)
+            if (handle != 0L && !destroyHandle(handle) && error == null) {
+                error = "停止时音频处理核心清理失败。"
+            }
+            samples?.fill(0)
+            val failure = error
+            main.post { finishCapture(job, failure) }
+        }
+    }
+
+    private fun validatedModelDirectory(job: Session): File? {
+        if (!job.withRecognition) return null
+        job.recognition = Recognition(RecognitionPhase.LOADING, "正在校验端侧模型…")
+        val startedAt = SystemClock.elapsedRealtime()
+        return try {
+            val directory = ModelPack.installedDir(this)
+            val valid = ModelPack.isInstalled(this)
+            DebugLog.event("asr.model_check", "valid=$valid elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
+            if (valid) return directory
+            if (directory.exists()) {
+                fallbackRecognition(job, "model_invalid", "已安装模型校验失败；为保护既有文件，不会自动覆盖。")
+            } else {
+                fallbackRecognition(job, "model_missing", "未安装模型，请先导入本版模型 ZIP。")
+            }
+            null
+        } catch (failure: RuntimeException) {
+            fallbackRecognition(job, "model_check_failed", "无法校验模型文件。")
+            null
+        }
+    }
+
+    private fun enableRecognition(job: Session, handle: Long, modelDirectory: File) {
+        job.recognition = Recognition(RecognitionPhase.LOADING, "正在加载端侧模型…")
+        val startedAt = SystemClock.elapsedRealtime()
+        val ready = try {
+            NativeCapture.enableAsr(handle, modelDirectory.absolutePath, job.config.mode, job.config.target,
+                job.hasLocal, job.refine)
+        } catch (failure: LinkageError) {
+            fallbackRecognition(job, "engine_unavailable", "端侧识别组件不可用。")
+            return
+        } catch (failure: RuntimeException) {
+            fallbackRecognition(job, "engine_exception", "端侧识别组件无法初始化。")
+            return
+        }
+        DebugLog.event("asr.engine_init", "ready=$ready elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
+        if (job.stopRequested) return
+        if (ready) {
+            job.recognition = Recognition(RecognitionPhase.READY, "端侧识别已就绪。")
+        } else {
+            fallbackRecognition(job, "engine_init_failed", "端侧模型加载失败。")
+        }
+    }
+
+    private fun pollRecognition(job: Session, handle: Long, stats: RecognitionStats) {
+        job.response.getAndSet(null)?.let { response ->
+            if (response.seq == job.seq && !job.stopRequested) {
+                NativeCapture.cloudResult(handle,response.seq,response.text.toByteArray(Charsets.UTF_8),response.done)
+            }
+        }
+        repeat(MAX_ASR_EVENTS_PER_CHUNK) {
+            if (job.stopRequested) return
+            val event = try {
+                NativeCapture.pollAsr(handle) ?: return
+            } catch (failure: LinkageError) {
+                fallbackRecognition(job, "poll_unavailable", "端侧识别组件不可用。")
+                return
+            } catch (failure: RuntimeException) {
+                fallbackRecognition(job, "poll_failed", "端侧识别结果读取失败。")
+                return
+            }
+            if (job.stopRequested) return
+            if (event.length < 2 || event[1] != '\t') return@repeat
+            val kind = event[0]
+            if (kind == 'E') {
+                // 不把 JNI 载荷传到日志或 UI，即使当前实现只返回固定错误文本。
+                fallbackRecognition(job, "engine_runtime_failed", "端侧识别发生错误。")
+                return
+            }
+            val split = if (kind == 'P') 1 else event.indexOf('\t',2)
+            if (split < 1) return@repeat
+            val seq = if (kind == 'P') 0L else event.substring(2,split).toLongOrNull() ?: return@repeat
+            if (kind != 'P' && kind != 'F' && seq != job.seq) return@repeat
+            if (kind == 'C') {
+                val payload = event.substring(split + 1).split('\t',limit=2)
+                val target = payload.firstOrNull()?.toIntOrNull()
+                if (payload.size == 2 && target != null && target in 1..2 && job.config.mode == 2) {
+                    runCloud(job,seq,target,payload[1])
+                }
+                return@repeat
+            }
+            if (kind == 'S') {
+                val code = event.substring(split + 1)
+                job.translationStatus = when (code) {
+                    "loading" -> "正在加载端侧翻译模型…"
+                    "translating" -> "正在本地翻译…"
+                    "cloud" -> "云端翻译"
+                    "offline" -> "端侧翻译"
+                    "fallback" -> "云端不可用 · 已改用端侧翻译"
+                    "cache" -> "本次会话缓存"
+                    "missing" -> "未安装翻译模型 · 仅显示原文"
+                    else -> "翻译暂不可用 · 保留原文"
+                }
+                if (code == "unavailable") job.translation = ""
+                DebugLog.event("mt.state", "id=$seq code=${if(code in setOf("cloud","offline","fallback","cache","missing","loading","translating")) code else "unavailable"}")
+                return@repeat
+            }
+            if (kind !in "PFRT") return@repeat
+            // 显示最新临时/定稿各一条，避免无限增长，也不拆开尾部 UTF-16 代理项。
+            var end = minOf(event.length, split + 1 + MAX_CAPTION_UNITS)
+            if (end < event.length && Character.isHighSurrogate(event[end - 1])) end--
+            val text = event.substring(split + 1, end)
+            if (text.isBlank()) return@repeat
+            if (kind == 'T') {
+                if (job.translation.isBlank()) DebugLog.event("mt.first", "id=$seq after_final_ms=${SystemClock.elapsedRealtime()-job.lastFinalAt}")
+                job.translation = text
+                return@repeat
+            }
+            if (kind == 'R') {
+                job.recognition = job.recognition.copy(finalized = text)
+                DebugLog.event("asr.refined", "id=$seq")
+                return@repeat
+            }
+            val current = job.recognition
+            val elapsedMs = SystemClock.elapsedRealtime() - stats.recordingStartedAt
+            stats.lastEventMs = elapsedMs
+            if (kind == 'P') {
+                stats.partialCount++
+                if (current.firstPartialMs == null) DebugLog.event("asr.first_partial", "capture_elapsed_ms=$elapsedMs")
+                job.recognition = current.copy(partial = text, firstPartialMs = current.firstPartialMs ?: elapsedMs)
+            } else {
+                stats.finalCount++
+                job.seq = seq
+                job.lastFinalAt = SystemClock.elapsedRealtime()
+                job.transport?.cancel()
+                job.transport = null
+                job.response.set(null)
+                job.translation = ""
+                if (job.config.mode != 0) job.translationStatus = "等待译文…"
+                if (stats.finalCount == 1L) DebugLog.event("asr.first_final", "capture_elapsed_ms=$elapsedMs")
+                job.recognition = current.copy(partial = "", finalized = text)
+            }
+        }
+    }
+
+    private fun runCloud(job:Session, id:Long, target:Int, source:String) {
+        if (job.stopRequested || job.config.mode != 2 || job.seq != id) return
+        val call = CloudTransport(job.config)
+        job.transport = call
+        fun publish(text:String, done:Boolean) {
+            if (!job.stopRequested && job.transport === call && job.seq == id) {
+                job.response.set(CloudEvent(id,text,done))
+            }
+        }
+        val work = Runnable {
+            if (job.stopRequested || job.seq != id || job.transport !== call) return@Runnable
+            try { publish(call.translate(source,target) { publish(it,false) },true) }
+            catch (_:Exception) { publish("",true) }
+        }
+        try { Thread(work,"SubtitleLite-cloud").start() }
+        catch (_:RuntimeException) { publish("",true) }
+    }
+
+    private fun fallbackRecognition(job: Session, reason: String, detail: String) {
+        DebugLog.warn("asr.fallback", "reason=$reason")
+        job.recognition = job.recognition.copy(
+            phase = RecognitionPhase.FALLBACK,
+            detail = detail,
+            partial = ""
+        )
+    }
+
+    private fun finishCapture(job: Session, failure: String?) {
+        if (session !== job) return
+        DebugLog.event("capture.summary", "input_hz=${job.rate} peak_rms=${job.peak}")
+        // 和 UI 请求在同一线程上取消，避免遗漏 worker 结束时晚到的按钮点击。
+        if (job.wavRequested) {
+            job.wavRequested = false
+            setExportResult("未保存 WAV：采集已停止。")
+        }
+        if (failure != null) {
+            stopFailed = true
+            stopDetail = failure
+        }
+        finishStop()
+    }
+
+    private fun buildRecord(config: AudioPlaybackCaptureConfiguration, rate: Int): AudioRecord? {
+        val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minimum <= 0) return null
+        val format = AudioFormat.Builder()
+            .setSampleRate(rate)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+        var record: AudioRecord? = null
+        var usable = false
+        try {
+            val candidate = AudioRecord.Builder().setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minimum * 2, 4096))
+                .setAudioPlaybackCaptureConfig(config).build()
+            record = candidate
+            usable = candidate.state == AudioRecord.STATE_INITIALIZED && candidate.sampleRate == rate &&
+                candidate.channelCount == 1 && candidate.audioFormat == AudioFormat.ENCODING_PCM_16BIT
+            return if (usable) candidate else null
+        } catch (failure: IllegalArgumentException) {
+            Log.w(TAG, "设备无法以 $rate Hz 采集播放音频", failure)
+            return null
+        } catch (failure: IllegalStateException) {
+            Log.w(TAG, "设备无法以 $rate Hz 采集播放音频", failure)
+            return null
+        } finally {
+            if (!usable) record?.let { closeRecord(it) }
+        }
+    }
+
+    private fun startRecording(record: AudioRecord): Boolean = try {
+        record.startRecording()
+        record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+    } catch (failure: IllegalArgumentException) {
+        Log.w(TAG, "设备无法以 ${record.sampleRate} Hz 开始采集播放音频", failure)
+        false
+    } catch (failure: IllegalStateException) {
+        Log.w(TAG, "设备无法以 ${record.sampleRate} Hz 开始采集播放音频", failure)
+        false
+    }
+
+    private fun closeRecord(record: AudioRecord) {
+        try {
+            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "AudioRecord 停止失败，继续释放", failure)
+        } finally {
+            try {
+                record.release()
+            } catch (failure: RuntimeException) {
+                Log.e(TAG, "AudioRecord 释放失败", failure)
+            }
+        }
+    }
+
+    private fun destroyHandle(handle: Long): Boolean {
+        try {
+            NativeCapture.destroy(handle)
+            return true
+        } catch (failure: LinkageError) {
+            Log.e(TAG, "音频处理核心清理失败", failure)
+        } catch (failure: RuntimeException) {
+            Log.e(TAG, "音频处理核心清理失败", failure)
+        }
+        return false
+    }
+
+    private fun snapshotAndSave(handle: Long) {
+        // Rust 句柄只由采集线程拥有；推送、轮询、快照和销毁始终串行。
+        var wav: ByteArray? = null
+        var passedToWriter = false
+        try {
+            val snapshot = NativeCapture.snapshotWav(handle)
+            wav = snapshot
+            if (snapshot == null) {
+                publishExport("未保存 WAV：生成快照失败。")
+                return
+            }
+            if (snapshot.size <= WAV_HEADER_BYTES) {
+                publishExport("未保存 WAV：没有可保存的 PCM 数据。")
+                return
+            }
+            // 任何时刻只允许一次手动快照；磁盘 I/O 不阻塞采集或主线程。
+            Thread({ writeWav(snapshot) }, "SubtitleLite-WAV").start()
+            passedToWriter = true
+        } catch (failure: LinkageError) {
+            Log.w(TAG, "生成调试 WAV 失败", failure)
+            publishExport("未保存 WAV：无法生成调试快照。")
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "生成调试 WAV 失败", failure)
+            publishExport("未保存 WAV：无法生成调试快照。")
+        } finally {
+            if (!passedToWriter) wav?.fill(0)
+        }
+    }
+
+    private fun writeWav(wav: ByteArray) {
+        var staging: File? = null
+        var result = "未保存 WAV：应用私有存储写入失败。"
+        try {
+            val dir = noBackupFilesDir ?: throw IOException("No private directory available for WAV export")
+            val target = File(dir, WAV_NAME)
+            val temporary = File(dir, "$WAV_NAME.new")
+            staging = temporary
+            FileOutputStream(temporary).use { output ->
+                output.write(wav)
+                output.fd.sync()
+            }
+            Files.move(temporary.toPath(), target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            staging = null
+            result = "已保存 16 kHz WAV：应用私有目录 no_backup/$WAV_NAME"
+        } catch (failure: IOException) {
+            Log.w(TAG, "写入调试 WAV 失败", failure)
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "写入调试 WAV 失败", failure)
+        } finally {
+            staging?.let { deleteStaging(it) }
+            wav.fill(0)
+            publishExport(result)
+        }
+    }
+
+    private fun deleteStaging(file: File) {
+        try {
+            Files.deleteIfExists(file.toPath())
+        } catch (failure: IOException) {
+            Log.w(TAG, "无法清理应用私有目录中的 WAV 暂存文件", failure)
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "无法清理应用私有目录中的 WAV 暂存文件", failure)
+        }
+    }
+
+    private fun publishExport(result: String) {
+        main.post { setExportResult(result) }
+    }
+}

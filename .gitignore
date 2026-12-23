@@ -1,0 +1,4 @@
+/work/
+/rust/target/
+__pycache__/
+*.pyc

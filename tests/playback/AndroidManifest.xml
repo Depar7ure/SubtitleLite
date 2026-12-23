@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.harness.subtitlelite.fixture">
+    <application android:label="SubtitleLite 测试播放器" android:allowAudioPlaybackCapture="true"
+        android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".PlaybackActivity" android:exported="true" />
+    </application>
+</manifest>
