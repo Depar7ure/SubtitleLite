@@ -19,7 +19,7 @@
 
 首个 GitHub Release：[v0.1.0rc1](https://github.com/Depar7ure/SubtitleLite/releases/tag/v0.1.0rc1)。发布附件包括 APK、源码快照和校验和。
 
-1. 安装 arm64 APK（Android 10+ / API 29+；目标 API 37；调试签名）。
+1. 安装 arm64 APK（Android 10+ / API 29+；目标 API 37；发布密钥签名；若已安装旧调试签名版本须先卸载）。
 2. 模型权重不嵌入 APK，也不在本仓库或 GitHub Release 中再分发。按 [M2Models.md](M2Models.md)、[PLAMOModel.md](PLAMOModel.md)、[FinalModel.md](FinalModel.md) 从官方来源下载并用脚本核对大小与 SHA-256。
 3. 在应用首页「导入识别模型 ZIP」导入中英流式识别模型包；打开「模型管理 · 离线翻译与句末精修」可导入 PLaMo `.gguf`（本地翻译）以及可选的 SenseVoice ZIP。
 4. 点「开始字幕」，按系统提示同意投屏并在需要时授予「显示在其他应用上层」，然后切换到允许采集的播放器。每次开始都需系统投屏授权，通知栏可停止。停止按钮/状态都可见。
@@ -62,7 +62,7 @@ pwsh -File .\_Scripts\Build-Test.ps1 -Sdk '<Android SDK>' -Jdk '<JDK 21>' -Ndk '
     -KotlinLibDir '<Gradle 9.6.1>/lib' -LlamaSource '<llama.cpp源码>'
 ```
 
-`Build-Test.ps1` 用 NDK clang/clang++ 和 Rust 静态库生成单一原生库，再用 Android Build Tools 生成、16 KiB 对齐并用本地调试密钥签名 APK。默认输出 `SubtitleLite-0.1.0rc1.apk`。默认版本参数 `-VersionName 0.1.0rc1 -VersionCode 6` 可按需覆盖。模型不会打进 APK。
+`Build-Test.ps1` 用 NDK clang/clang++ 和 Rust 静态库生成单一原生库，再用 Android Build Tools 生成、16 KiB 对齐并默认用发布密钥签名 APK。默认读取 `%USERPROFILE%\my-release-key.jks`（PKCS12，别名 `my-alias`）；口令来自当前 Windows 用户的 DPAPI 加密凭据 `%LOCALAPPDATA%\SubtitleLite\signing\release-keystore.credential`，可用 `_Scripts\Set-ReleaseSigningCredential.ps1` 首次保存或更换口令，也可临时设置 `SUBTITLELITE_RELEASE_KEYSTORE_PASSWORD`。密钥库、别名、类型和凭据文件可分别通过 `-ReleaseKeyStore`、`-ReleaseKeyAlias`、`-ReleaseKeyStoreType`、`-ReleaseKeyCredentialFile` 覆盖；`-DebugSigning` 仍保留原调试密钥行为。默认输出 `SubtitleLite-0.1.0rc1.apk`。默认版本参数 `-VersionName 0.1.0rc1 -VersionCode 6` 可按需覆盖。模型不会打进 APK。
 
 ## 目录
 
@@ -72,6 +72,6 @@ pwsh -File .\_Scripts\Build-Test.ps1 -Sdk '<Android SDK>' -Jdk '<JDK 21>' -Ndk '
 - `_Scripts/` — 固定版本依赖获取与构建脚本
 - `LICENSES/` — 第三方软件许可与声明文本；模型具体许可见上述模型文档
 
-**归档状态**：初步版本已验证。临时验证脚本、测试夹具、Rust 编译中间目录和本地工具链缓存已清理；完整测试与发布说明作为 `v0.1.0rc1` 标签及 GitHub Release 的归档保留，不再属于当前 `main` 的构建输入。
+**归档状态**：初步版本已验证。临时验证脚本、测试夹具、Rust 编译中间目录和本地工具链缓存已清理；完整测试与发布说明作为 `v0.1.0rc1` 标签及 GitHub Release 的归档保留，不再属于当前 `main` 的构建输入。2026-12-23 已将 Release 的 APK 改为发布密钥签名并重新上传 APK、校验值和说明；源码快照 ZIP 保持原始 `v0.1.0rc1` 标签内容不变，`main` 已加入默认发布签名配置。
 
 **许可证**：项目自有代码按 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE) 发布，这是常被简称为 MIT-NC 的“非 Claude / No Claude”许可，除许可定义的 Anthropic/Claude 相关 Excluded Party 外，允许按 MIT 条款使用、复制、修改、合并、发布、分发、再许可及销售；下游须保留第 1 条 notice 并将第 2 条 NO CLAUDE EXCLUSION 继续传递。第 2 条是许可范围的排除与权利保留，不是 OSI/FSF 认可的开源许可。第三方库、模型保留各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。许可原文来源：[the-shop/mitnc](https://github.com/the-shop/mitnc)。

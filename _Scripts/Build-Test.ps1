@@ -9,7 +9,12 @@ param(
     [string]$LlamaSource,
     [string]$VersionName = '0.1.0rc1',
     [int]$VersionCode = 6,
-    [string]$Rustc = 'rustc'
+    [string]$Rustc = 'rustc',
+    [string]$ReleaseKeyStore = (Join-Path $HOME 'my-release-key.jks'),
+    [string]$ReleaseKeyAlias = 'my-alias',
+    [string]$ReleaseKeyStoreType = 'PKCS12',
+    [string]$ReleaseKeyCredentialFile = (Join-Path $env:LOCALAPPDATA 'SubtitleLite\signing\release-keystore.credential'),
+    [switch]$DebugSigning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +33,24 @@ if (-not $RustAndroidSysroot) {
 function Run-Checked([string]$Tool, [string[]]$Arguments) {
     & $Tool @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed (exit $LASTEXITCODE)" }
+}
+
+function Get-ReleaseKeyPassword([string]$CredentialFile) {
+    $fromEnvironment = $env:SUBTITLELITE_RELEASE_KEYSTORE_PASSWORD
+    if (-not [string]::IsNullOrEmpty($fromEnvironment)) { return $fromEnvironment }
+
+    if (-not (Test-Path -LiteralPath $CredentialFile -PathType Leaf)) {
+        throw "Release signing credential not found: $CredentialFile. Run _Scripts\Set-ReleaseSigningCredential.ps1 first, or set SUBTITLELITE_RELEASE_KEYSTORE_PASSWORD."
+    }
+    try {
+        $encrypted = (Get-Content -LiteralPath $CredentialFile -Raw).Trim()
+        $secure = ConvertTo-SecureString -String $encrypted
+    } catch {
+        throw "Release signing credential cannot be decrypted for the current Windows user. Re-run _Scripts\Set-ReleaseSigningCredential.ps1."
+    }
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 }
 
 $tools = Join-Path $Sdk 'build-tools\37.0.0'
@@ -175,15 +198,32 @@ try {
 }
 Run-Checked $align @('-P', '16', '-v', '4', $rawApk, $alignedApk)
 
-# 仅生成侧载调试密钥；此密钥不打包进交付，不能用于发布。
-$key = Join-Path $work 'm1-debug.p12'
-if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
-    Run-Checked $keytool @('-genkeypair', '-keystore', $key, '-storetype', 'PKCS12',
-        '-storepass', 'android', '-keypass', 'android', '-alias', 'androiddebugkey',
-        '-dname', 'CN=Android Debug,O=SubtitleLite,C=US', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000')
+if ($DebugSigning) {
+    # 仅生成侧载调试密钥；此密钥不打包进交付，不能用于发布。
+    $key = Join-Path $work 'm1-debug.p12'
+    if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
+        Run-Checked $keytool @('-genkeypair', '-keystore', $key, '-storetype', 'PKCS12',
+            '-storepass', 'android', '-keypass', 'android', '-alias', 'androiddebugkey',
+            '-dname', 'CN=Android Debug,O=SubtitleLite,C=US', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000')
+    }
+    Run-Checked $signer @('sign', '--ks', $key, '--ks-pass', 'pass:android',
+        '--ks-key-alias', 'androiddebugkey', '--v4-signing-enabled', 'false', '--out', $apk, $alignedApk)
+} else {
+    # 默认使用发布密钥。口令来自环境变量或当前 Windows 用户的 DPAPI 凭据文件，不写入命令行参数、脚本或仓库。
+    if (-not (Test-Path -LiteralPath $ReleaseKeyStore -PathType Leaf)) { throw "Release keystore not found: $ReleaseKeyStore" }
+    $signingPassword = Get-ReleaseKeyPassword -CredentialFile $ReleaseKeyCredentialFile
+    $passwordEnv = 'SUBTITLELITE_APK_SIGNING_PASSWORD'
+    $previousPassword = [Environment]::GetEnvironmentVariable($passwordEnv, 'Process')
+    [Environment]::SetEnvironmentVariable($passwordEnv, $signingPassword, 'Process')
+    try {
+        Run-Checked $signer @('sign', '--ks', $ReleaseKeyStore, '--ks-type', $ReleaseKeyStoreType,
+            '--ks-key-alias', $ReleaseKeyAlias, '--ks-pass', "env:$passwordEnv", '--key-pass', "env:$passwordEnv",
+            '--v4-signing-enabled', 'false', '--out', $apk, $alignedApk)
+    } finally {
+        [Environment]::SetEnvironmentVariable($passwordEnv, $previousPassword, 'Process')
+        $signingPassword = $null
+    }
 }
-Run-Checked $signer @('sign', '--ks', $key, '--ks-pass', 'pass:android',
-    '--ks-key-alias', 'androiddebugkey', '--v4-signing-enabled', 'false', '--out', $apk, $alignedApk)
 Run-Checked $signer @('verify', '--verbose', $apk)
 Run-Checked $align @('-c', '-P', '16', '4', $apk)
 Get-Item -LiteralPath $apk | Select-Object FullName, Length | Format-List
