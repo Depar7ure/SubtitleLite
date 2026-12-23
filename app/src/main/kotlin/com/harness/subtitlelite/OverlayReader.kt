@@ -15,7 +15,10 @@ internal data class OverlayReadState(
     val historyVersion: Long,
     val size: Int,
     val oldestSeq: Long?,
-    val newestSeq: Long?
+    val newestSeq: Long?,
+    val liveDraft: CaptionDraft? = null,
+    /** 无当前可见文字时仍保留自适应底板：近透明、2085×100 目标并按安全区限幅。 */
+    val idleVisible: Boolean = false
 ) {
     val controlsVisible: Boolean get() = mainVisible || onlyExpandButton
 }
@@ -73,7 +76,7 @@ internal class OverlayReader(
                 if (oldest != null) {
                     anchorSeq = oldest
                     transientNotice = EVICTION_NOTICE
-                } else {
+                } else if (read.live.liveDraft == null) {
                     anchorSeq = null
                     following = true
                     unreadFinals = 0
@@ -86,7 +89,7 @@ internal class OverlayReader(
         } else {
             timersActive = false
         }
-        return buildState(read.live)
+        return buildState(read.live).copy(liveDraft = read.live.liveDraft)
     }
 
     fun tapAdvance(): Boolean {
@@ -184,6 +187,19 @@ internal class OverlayReader(
         timersActive = false
     }
 
+    /** 收起态连续横滚认领后停止实时过期与新 F 自动跟随；草稿本身也能停在任意位置。 */
+    fun lockCompactReading() {
+        val read = freshRead()
+        if (following) {
+            following = false
+            anchorSeq = read.view.entries.lastOrNull()?.seq
+            unreadFinals = 0
+            seenFinalCount = read.live.finalCount
+        }
+        transientNotice = null
+        timersActive = false
+    }
+
     fun endDrag() {
         dragging = false
         timersActive = false
@@ -261,7 +277,7 @@ internal class OverlayReader(
         }
         if (!following) {
             val entry = entries.firstOrNull { it.seq == anchorSeq }
-            return OverlayReadState(entry != null, expanded, false, false, "", entry, anchorSeq, false,
+            return OverlayReadState(entry != null || live.liveDraft != null, expanded, false, false, "", entry, anchorSeq, false,
                 unreadFinals, notice, listVersion(), entries.size,
                 lastRead?.view?.oldestSeq, lastRead?.view?.newestSeq)
         }
@@ -284,8 +300,10 @@ internal class OverlayReader(
         return if (live.size > 0) {
             OverlayReadState(false, false, true, false, "", null, null, true, 0, notice,
                 listVersion(), entries.size, lastRead?.view?.oldestSeq, lastRead?.view?.newestSeq)
+                .copy(idleVisible = true)
         } else OverlayReadState(false, false, false, false, "", null, null, true, 0, notice,
             listVersion(), entries.size, lastRead?.view?.oldestSeq, lastRead?.view?.newestSeq)
+            .copy(idleVisible = true)
     }
 
     private fun liveState(live: CaptionLiveSnapshot, partialVisible: Boolean, finalVisible: Boolean, notice: String?): OverlayReadState {

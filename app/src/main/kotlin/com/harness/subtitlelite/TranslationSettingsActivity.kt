@@ -49,6 +49,7 @@ class TranslationSettingsActivity : Activity() {
     private lateinit var key: EditText
     private lateinit var forget: Button
     private lateinit var allowHttp: CheckBox
+    private lateinit var allowDraft: CheckBox
     private lateinit var status: TextView
     private lateinit var cloud: LinearLayout
     private lateinit var stored: Profile
@@ -92,13 +93,20 @@ class TranslationSettingsActivity : Activity() {
 
         cloud = card()
         cloud.label("云端服务", 19, true)
-        cloud.label("仅发送定稿字幕，不发送音频。切换前请先保存，未保存的修改会丢失。")
+        cloud.label("默认仅发送定稿字幕，不发送音频。云端预译默认关闭，可在下方单独授权。切换前请先保存，未保存的修改会丢失。")
         val index = TranslationSettings.selected(this)
         provider = cloud.choice("服务预设", TranslationSettings.providers, index)
         base = cloud.field("服务地址（BaseURL）", "https://api.example.com/v1", 512, InputType.TYPE_TEXT_VARIATION_URI)
         cloud.label("按服务要求填写版本路径。更改地址后需重新输入密钥。")
         allowHttp = CheckBox(this).apply {
             text = "允许局域网 HTTP 明文传输（仅私有 IPv4，不能使用密钥）"
+            setTextColor(ink)
+            buttonTintList = ColorStateList.valueOf(primary)
+            setOnCheckedChangeListener { _, _ -> status.text = "" }
+            cloud.addView(this, params(6))
+        }
+        allowDraft = CheckBox(this).apply {
+            text = "允许云端预译未定稿片段（默认关闭）"
             setTextColor(ink)
             buttonTintList = ColorStateList.valueOf(primary)
             setOnCheckedChangeListener { _, _ -> status.text = "" }
@@ -117,7 +125,7 @@ class TranslationSettingsActivity : Activity() {
             val selectedMode = mode.selectedItemPosition
             val language = target.selectedItemPosition
             if (selectedMode == 2) confirmCloud(test = false) else worker("正在保存…", finishOnSuccess = true) {
-                TranslationSettings.save(applicationContext, selectedMode, language, 10, null, "")
+                TranslationSettings.save(applicationContext, selectedMode, language, 10, null, "", allowCloudDraft = false)
                 "翻译设置已保存"
             }
         }
@@ -167,6 +175,7 @@ class TranslationSettingsActivity : Activity() {
         keyHint()
         allowHttp.visibility = if (stored.custom) View.VISIBLE else View.GONE
         allowHttp.isChecked = stored.http
+        allowDraft.isChecked = false
         status.text = ""
     }
 
@@ -198,10 +207,12 @@ class TranslationSettingsActivity : Activity() {
         val language = target.selectedItemPosition
         val limit = timeouts[timeout.selectedItemPosition]
         val disclosure = if (test) "仅发送固定测试词“Hello”，不会发送字幕或保存设置。"
-            else "从下次识别开始，将已定稿的字幕文字发给以下服务，不发送音频。选择本地或关闭并保存即可撤销授权。"
+            else if (allowDraft.isChecked)
+                "从下次识别开始，定稿与尚未定稿的临时片段都可能发给以下服务（同一前缀会重复发送、识别错误也可能发送，且服务可能留存并按用量收费），不发送音频。取消勾选并保存即可撤销云端预译；选择本地或关闭并保存即可撤销全部云端翻译。"
+            else "从下次识别开始，仅将已定稿的字幕文字发给以下服务，不发送音频。需要临时片段预译时另勾选独立授权。选择本地或关闭并保存即可撤销授权。"
         val auth = if (replacement.isNotEmpty() || profile.hasKey) "请求携带此预设的 API Key。" else "请求不含 API Key。"
         val warning = if (endpoint.cleartext) "\n\n警告：HTTP 不加密，同一网络中的其他人可能看到或篡改文字。" else ""
-        AlertDialog.Builder(this).setTitle(if (test) "发送测试请求？" else "允许发送定稿字幕？")
+        AlertDialog.Builder(this).setTitle(if (test) "发送测试请求？" else if (allowDraft.isChecked) "允许发送定稿与临时片段？" else "允许发送定稿字幕？")
             .setMessage("$disclosure\n\n${endpoint.completionUrl}\n\n${auth}服务可能留存文字并按用量收费。请确认地址可信。$warning")
             .setNegativeButton("取消", null).setPositiveButton(if (test) "仅测试一次" else "同意并保存") { _, _ ->
                 withLanPermission(endpoint) {
@@ -217,7 +228,8 @@ class TranslationSettingsActivity : Activity() {
                             testing = null
                         }
                     } else worker("正在保存…", finishOnSuccess = true) {
-                        TranslationSettings.save(applicationContext, 2, language, limit, profile, replacement)
+                        TranslationSettings.save(applicationContext, 2, language, limit, profile, replacement,
+                            allowCloudDraft = allowDraft.isChecked)
                         "云端设置已保存"
                     }
                 }

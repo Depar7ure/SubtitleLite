@@ -49,7 +49,7 @@ $buildConfigStub = @'
 package com.harness.subtitlelite;
 public final class BuildConfig {
     public static final boolean DEBUG = false;
-    public static final String VERSION_NAME = "0.1.0rc2";
+    public static final String VERSION_NAME = "1.0.0";
 }
 '@
 $rStub = @'
@@ -75,7 +75,8 @@ $testsOut = Join-Path $run 'pure-test-classes'
 New-Item -ItemType Directory -Path $testsOut -Force | Out-Null
 $sourceDir = Join-Path $root 'app\src\main\kotlin\com\harness\subtitlelite'
 $pure = @('CaptionFormatter.kt', 'CaptionEvents.kt', 'CaptionHistory.kt', 'CaptionPresentation.kt',
-    'OverlayReader.kt', 'OverlayGeometry.kt', 'OverlayGestures.kt') | ForEach-Object { Join-Path $sourceDir $_ }
+    'OverlayReader.kt', 'OverlayGeometry.kt', 'OverlayGestures.kt', 'CompactViewport.kt',
+    'AdaptiveOverlayPolicy.kt') | ForEach-Object { Join-Path $sourceDir $_ }
 $testFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests\kotlin') -Filter '*.kt' -File | ForEach-Object FullName)
 $testCompileArgs = @('-Djava.awt.headless=true', '-cp', "$KotlinLibDir\*",
     'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-jvm-target', '1.8',

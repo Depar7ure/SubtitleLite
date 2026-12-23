@@ -4,6 +4,9 @@ pub use capture::{Capture, MAX_INPUT, WAV_CAPACITY};
 #[cfg(any(target_os = "android", test))]
 mod event_queue;
 
+#[cfg(any(target_os = "android", test))]
+mod draft_planner;
+
 #[cfg(target_os = "android")]
 mod android_ffi;
 

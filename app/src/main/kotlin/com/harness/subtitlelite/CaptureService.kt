@@ -30,6 +30,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 class CaptureService : Service() {
     private enum class Phase { IDLE, STARTING, RECORDING, STOPPING, STOPPED, FAILED }
@@ -43,6 +45,7 @@ class CaptureService : Service() {
     )
 
     private class CloudEvent(val seq:Long, val text:String, val done:Boolean)
+    private class DraftCloudEvent(val requestId:Long, val text:String, val done:Boolean)
 
     private class Session(val withRecognition: Boolean) {
         @Volatile var stopRequested = false
@@ -63,6 +66,8 @@ class CaptureService : Service() {
         var refine = false
         var lastFinalAt = 0L
         val response = AtomicReference<CloudEvent?>(null)
+        val draftResponse = ConcurrentLinkedQueue<DraftCloudEvent>()
+        val draftTransports = ConcurrentHashMap<Long, CloudTransport>()
     }
 
     // 计时起点是 AudioRecord 已启动；这里不测量标注出词时刻或屏幕呈现时刻。
@@ -396,6 +401,9 @@ class CaptureService : Service() {
             job.history.close()
             job.response.set(null)
             job.transport?.cancel()
+            job.draftTransports.values.forEach { it.cancel() }
+            job.draftTransports.clear()
+            job.draftResponse.clear()
             setStatus(Phase.STOPPING, "正在停止采集")
         }
     }
@@ -463,11 +471,15 @@ class CaptureService : Service() {
                 job.timeline.setTranslationEnabled(job.config.mode != 0)
                 job.hasLocal = job.config.mode != 0 && ExtraModels.verified(this,false)
                 job.refine = !job.stopRequested && ExtraModels.enabled(this) && ExtraModels.verified(this,true)
-                job.translationStatus = when {
-                    job.config.mode == 0 -> "仅显示原文"
-                    job.config.mode == 2 -> "云端翻译 · 只发送定稿文字"
-                    job.hasLocal -> "端侧翻译已启用 · 等待定稿"
-                    else -> "未安装翻译模型 · 当前只显示原文"
+                job.translationStatus = when (DraftRouting.route(
+                    job.config.mode, job.hasLocal, job.config.allowCloudDraft
+                )) {
+                    DraftRoute.NONE -> if (job.config.mode == 0) "仅显示原文"
+                        else if (job.config.mode == 2) "云端翻译 · 只发送定稿文字（无实时保证）"
+                        else "未安装翻译模型 · 当前只显示原文"
+                    DraftRoute.CLOUD -> "云端翻译 · 已单独授权临时片段预译"
+                    DraftRoute.LOCAL -> if (job.config.mode == 2) "云端终译 · 端侧短语预译"
+                        else "端侧翻译已启用 · 短语预译"
                 }
                 DebugLog.event("mt.config", "mode=${job.config.mode} target=${job.config.target} local=${job.hasLocal} refine=${job.refine}")
             }
@@ -609,7 +621,7 @@ class CaptureService : Service() {
         val startedAt = SystemClock.elapsedRealtime()
         val ready = try {
             NativeCapture.enableAsr(handle, modelDirectory.absolutePath, job.config.mode, job.config.target,
-                job.hasLocal, job.refine)
+                job.hasLocal, job.refine, job.config.allowCloudDraft)
         } catch (failure: LinkageError) {
             fallbackRecognition(job, "engine_unavailable", "端侧识别组件不可用。")
             return
@@ -630,6 +642,13 @@ class CaptureService : Service() {
         job.response.getAndSet(null)?.let { response ->
             if (response.seq == job.seq && !job.stopRequested) {
                 NativeCapture.cloudResult(handle,response.seq,response.text.toByteArray(Charsets.UTF_8),response.done)
+            }
+        }
+        while (true) {
+            val response = job.draftResponse.poll() ?: break
+            if (!job.stopRequested) {
+                NativeCapture.cloudDraftResult(handle, response.requestId,
+                    response.text.toByteArray(Charsets.UTF_8), response.done)
             }
         }
         repeat(MAX_ASR_EVENTS_PER_CHUNK) {
@@ -715,6 +734,16 @@ class CaptureService : Service() {
                     "caption.overflow",
                     "dropped=${effect.dropped} first=${effect.firstSeq ?: "none"} last=${effect.lastSeq ?: "none"}"
                 )
+                is CaptionEffect.DraftApplied ->
+                    DebugLog.event("draft.applied", "id=${effect.utteranceId} span=${effect.spanId}")
+                is CaptionEffect.DraftCloudRequested -> {
+                    if (DraftRouting.mayTransmitDraft(
+                            DraftRouting.route(job.config.mode, job.hasLocal, job.config.allowCloudDraft),
+                            job.config.mode == 2, job.config.allowCloudDraft
+                        )) {
+                        runDraftCloud(job, effect.requestId, effect.target, effect.source)
+                    }
+                }
                 CaptionEffect.Ignored -> Unit
             }
         }
@@ -743,12 +772,44 @@ class CaptureService : Service() {
         catch (_:RuntimeException) { publish("",true) }
     }
 
+    /** 独立请求号路由云端预译；不读写正式请求的单槽，不因新 F 取消旧草稿。 */
+    private fun runDraftCloud(job: Session, requestId: Long, target: Int, source: String) {
+        if (job.stopRequested || !DraftRouting.mayTransmitDraft(
+                DraftRouting.route(job.config.mode, job.hasLocal, job.config.allowCloudDraft),
+                job.config.mode == 2, job.config.allowCloudDraft
+            )) return
+        val call = CloudTransport(job.config)
+        if (job.draftTransports.putIfAbsent(requestId, call) != null) return
+        fun publish(text: String, done: Boolean) {
+            if (!job.stopRequested && job.draftTransports[requestId] === call) {
+                job.draftResponse.add(DraftCloudEvent(requestId, text, done))
+                if (done) job.draftTransports.remove(requestId, call)
+            }
+        }
+        val work = Runnable {
+            if (job.stopRequested || job.draftTransports[requestId] !== call) return@Runnable
+            try {
+                publish(call.translate(source, target) { publish(it, false) }, true)
+            } catch (_: Exception) {
+                publish("", true)
+            }
+        }
+        try {
+            Thread(work, "SubtitleLite-draft-cloud").start()
+        } catch (_: RuntimeException) {
+            publish("", true)
+        }
+    }
+
     private fun fallbackRecognition(job: Session, reason: String, detail: String) {
         DebugLog.warn("asr.fallback", "reason=$reason")
         job.history.onEngineStopped(SystemClock.elapsedRealtime())
         job.transport?.cancel()
         job.transport = null
         job.response.set(null)
+        job.draftTransports.values.forEach { it.cancel() }
+        job.draftTransports.clear()
+        job.draftResponse.clear()
         job.recognition = job.recognition.copy(
             phase = RecognitionPhase.FALLBACK,
             detail = detail

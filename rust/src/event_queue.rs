@@ -57,6 +57,14 @@ impl EventQueue {
             'P' => {
                 self.entries.retain(|entry| entry.kind != 'P');
             }
+            'V' => {
+                // 每段只保留最新累计译文；合并后首个有效内容仍需最先被界面取走。
+                if let Some(utterance) = text.split('\t').next() {
+                    self.entries.retain(|entry| {
+                        entry.kind != 'V' || entry.text.split('\t').next() != Some(utterance)
+                    });
+                }
+            }
             'T' => {
                 if let Some(seq) = seq {
                     self.entries
@@ -146,10 +154,11 @@ impl EventQueue {
 
     fn drop_one_replaceable(&mut self) -> bool {
         // 优先丢掉仅用于实时展示、之后会被 D 覆盖的流式预览，再丢进度，最后是临时原文。
-        for kind in *b"TP" {
+        for kind in *b"VTP" {
             if let Some(index) = self.entries.iter().position(|entry| {
                 let p = priority(entry.kind, &entry.text);
-                (kind == b'T' && p == Priority::Preview) || (kind == b'P' && p == Priority::Partial)
+                ((kind == b'T' || kind == b'V') && p == Priority::Preview)
+                    || (kind == b'P' && p == Priority::Partial)
             }) {
                 self.entries.remove(index);
                 return true;
@@ -238,6 +247,7 @@ fn priority(kind: char, text: &str) -> Priority {
     match kind {
         'P' => Priority::Partial,
         'T' => Priority::Preview,
+        'V' => Priority::Preview,
         'S' => match status_code(text) {
             Some("loading" | "translating") => Priority::Progress,
             Some("missing" | "unavailable" | "off" | "disabled") => Priority::Critical,

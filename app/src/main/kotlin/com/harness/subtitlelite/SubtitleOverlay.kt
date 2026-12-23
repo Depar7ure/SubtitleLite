@@ -22,6 +22,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.VelocityTracker
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -76,6 +77,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
     private var legacyInsetRight = 0
     private var legacyInsetBottom = 0
     private var lastControlsFit = true
+    private var velocityTracker: VelocityTracker? = null
 
     private val styleChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         main.post { if (!closed && !recognitionStopped) onStyleChanged() }
@@ -377,6 +379,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     return true
                 }
                 if (activeGesture != null) cancelActiveGesture(false)
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
                 val mode = when (style.moveMode) {
                     OverlaySettings.DIRECT -> GestureMode.DIRECT
                     else -> if (moveFixed) GestureMode.FIXED else GestureMode.MOVING
@@ -401,6 +405,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     return true
                 }
                 val active = activeGesture ?: return false
+                velocityTracker?.addMovement(event)
                 applyEffects(active.onMove(event.getPointerId(0), event.rawX, event.rawY), view)
                 return true
             }
@@ -413,8 +418,17 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 main.removeCallbacks(longPress)
                 activeGesture = null
                 gestureView = null
+                val tracker = velocityTracker
+                var velocityX = 0f
+                if (tracker != null) {
+                    tracker.addMovement(event)
+                    tracker.computeCurrentVelocity(1000)
+                    velocityX = tracker.xVelocity
+                    tracker.recycle()
+                    velocityTracker = null
+                }
                 if (event.pointerCount == 1) {
-                    applyEffects(active.onUp(event.getPointerId(0), event.rawX, event.rawY), view)
+                    applyEffects(active.onUp(event.getPointerId(0), event.rawX, event.rawY), view, velocityX)
                 } else {
                     applyEffects(active.cancel(), view)
                 }
@@ -434,12 +448,14 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         activeGesture = null
         gestureView = null
         active?.cancel()
+        velocityTracker?.recycle()
+        velocityTracker = null
         if (reader.dragging) reader.endDrag()
         dragStartRect = null
         if (refreshAfter && !closed && !recognitionStopped) refresh()
     }
 
-    private fun applyEffects(effects: List<GestureEffect>, view: View) {
+    private fun applyEffects(effects: List<GestureEffect>, view: View, scrollVelocityX: Float = 0f) {
         var changed = false
         var endedDrag = false
         for (effect in effects) {
@@ -478,12 +494,16 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     endedDrag = true
                 }
                 GestureEffect.TapAdvance -> {
-                    if (!reader.expanded && reader.tapAdvance()) changed = true
+                    if (!reader.expanded) host?.onCompactTapAdvance()
                 }
                 is GestureEffect.Swipe -> {
                     val moved = if (effect.direction == SwipeDirection.OLDER) reader.swipeOlder() else reader.swipeNewer()
                     if (moved) changed = true
                 }
+                is GestureEffect.ScrollStart -> host?.onCompactScrollStart(effect.dx)
+                is GestureEffect.ScrollBy -> host?.onCompactScrollBy(effect.dx)
+                GestureEffect.ScrollEnd -> host?.onCompactScrollEnd(scrollVelocityX)
+                GestureEffect.ScrollCancel -> host?.onCompactScrollCancel()
             }
         }
         if (changed && !closed && !recognitionStopped) {
@@ -542,7 +562,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         private val statusRow = LinearLayout(ui)
         private val statusText = TextView(ui)
         private val compactReturn = actionChip("回到实时")
-        private val compact = LinearLayout(ui)
+        private val compact = FrameLayout(ui)
+        private val compactFlow = CompactCaptionView(ui)
         private val liveView = TextView(ui)
         private val sourceView = TextView(ui)
         private val targetView = TextView(ui)
@@ -553,6 +574,11 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         private val buttons = LinkedHashMap<ButtonKind, RoundButtonWindow>()
         private var mainAttached = false
         private var mainParams: LayoutParams? = null
+        private var lastMainWidth = -1
+        private var lastMainHeight = -1
+        private var lastMainX = Int.MIN_VALUE
+        private var lastMainY = Int.MIN_VALUE
+        private var lastMainAlpha = Float.NaN
         private var adapterVersion = Long.MIN_VALUE
         private var adapterFont = -1
         private var adapterTranslation = false
@@ -613,20 +639,15 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             compactReturn.setOnClickListener { reader.returnLive(); refresh() }
             root.addView(statusRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-            compact.orientation = LinearLayout.VERTICAL
-            compact.gravity = Gravity.CENTER_HORIZONTAL
-            compact.addView(liveView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            compact.addView(sourceView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            compact.addView(targetView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            for (line in listOf(liveView, sourceView, targetView)) {
-                line.isSingleLine = true
-                line.gravity = Gravity.CENTER
-                line.ellipsize = TextUtils.TruncateAt.START
-                line.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                line.includeFontPadding = true
+            compact.addView(compactFlow, FrameLayout.LayoutParams(lastCompactWidth - dp(28), ViewGroup.LayoutParams.WRAP_CONTENT))
+            compactFlow.onReadingChanged = {
+                reader.lockCompactReading()
+                refresh()
             }
-            sourceView.setTextColor(SOURCE_WHITE)
-            liveView.setTextColor(SOURCE_WHITE)
+            compactFlow.onReturnedLive = {
+                reader.returnLive()
+                refresh()
+            }
             root.addView(compact, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
             listArea.visibility = View.GONE
@@ -701,6 +722,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
 
         fun removeAll() {
             main.removeCallbacks(longPress)
+            velocityTracker?.recycle()
+            velocityTracker = null
             root.setOnTouchListener(null)
             header.setOnTouchListener(null)
             listView.setOnItemClickListener(null)
@@ -731,18 +754,72 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             val expanded = state.expanded && state.mainVisible
             header.visibility = if (expanded) View.VISIBLE else View.GONE
             listArea.visibility = if (expanded) View.VISIBLE else View.GONE
-            compact.visibility = if (!expanded && state.mainVisible) View.VISIBLE else View.GONE
+            val idle = !expanded && state.idleVisible
+            compact.visibility = if (!expanded && (state.mainVisible || idle)) View.VISIBLE else View.GONE
             root.setPadding(dp(14), dp(if (expanded) 8 else 6), dp(14), dp(if (expanded) 7 else 6))
             updateTextViews(state, expanded)
-            if (!expanded && state.mainVisible) {
+            if (idle) {
+                val target = AdaptiveOverlaySizing.idle(display.safe, display.bounds)
+                val horizontalPadding = root.paddingLeft + root.paddingRight
+                val verticalPadding = root.paddingTop + root.paddingBottom
+                setCompactViewportWidth((target.width - horizontalPadding).coerceAtLeast(1))
+                compactFlow.prepareIdle((target.height - verticalPadding).coerceAtLeast(1))
                 root.measure(
                     View.MeasureSpec.makeMeasureSpec(display.safe.width, View.MeasureSpec.AT_MOST),
                     View.MeasureSpec.makeMeasureSpec(display.safe.height, View.MeasureSpec.AT_MOST)
                 )
-                val measuredW = root.measuredWidth.coerceAtLeast(1)
-                val measuredH = root.measuredHeight.coerceAtLeast(1)
-                lastCompactWidth = measuredW
-                lastCompactHeight = measuredH
+                lastCompactWidth = root.measuredWidth.coerceAtLeast(1)
+                lastCompactHeight = root.measuredHeight.coerceAtLeast(1)
+            } else if (!expanded && state.mainVisible) {
+                val horizontalPadding = root.paddingLeft + root.paddingRight
+                val verticalPadding = root.paddingTop + root.paddingBottom
+                val maxWindowWidth = AdaptiveOverlaySizing.widthLimit(display.safe.width)
+                val maxWindowHeight = minOf(
+                    AdaptiveOverlaySizing.heightLimit(display.bounds), display.safe.height
+                )
+                val maxViewportWidth = (maxWindowWidth - horizontalPadding).coerceAtLeast(1)
+                val maxViewportHeight = (maxWindowHeight - verticalPadding).coerceAtLeast(1)
+                val adaptive = state.following || lastCompactWidth == 0 ||
+                    lastCompactWidth > maxWindowWidth || lastCompactHeight > maxWindowHeight
+                val statusHeight = if (statusRow.visibility == View.VISIBLE) {
+                    statusRow.measure(
+                        View.MeasureSpec.makeMeasureSpec(maxViewportWidth, View.MeasureSpec.AT_MOST),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                    )
+                    statusRow.measuredHeight
+                } else 0
+                val availableHeight = (maxViewportHeight - statusHeight).coerceAtLeast(1)
+                if (adaptive) {
+                    val viewport = compactFlow.prepareAdaptive(
+                        maxViewportWidth = maxViewportWidth,
+                        maxViewportHeight = availableHeight,
+                        minViewportHeight = minOf(availableHeight, (AdaptiveOverlaySizing.IDLE_HEIGHT_PX - verticalPadding).coerceAtLeast(1)),
+                        minViewportWidth = minOf(maxViewportWidth, (dp(160) - horizontalPadding).coerceAtLeast(1))
+                    )
+                    setCompactViewportWidth(viewport.width)
+                    if (statusRow.visibility == View.VISIBLE) {
+                        val lp = statusRow.layoutParams
+                        if (lp.width != viewport.width) {
+                            lp.width = viewport.width
+                            statusRow.layoutParams = lp
+                        }
+                    }
+                } else {
+                    val lockedWidth = (lastCompactWidth - horizontalPadding).coerceIn(1, maxViewportWidth)
+                    val lockedHeight = (lastCompactHeight - verticalPadding - statusHeight)
+                        .coerceIn(1, availableHeight)
+                    setCompactViewportWidth(lockedWidth)
+                    compactFlow.prepareHorizontal(lockedWidth, lockedHeight)
+                }
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(display.safe.width, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(display.safe.height, View.MeasureSpec.AT_MOST)
+                )
+                lastCompactWidth = minOf(root.measuredWidth.coerceAtLeast(1), maxWindowWidth)
+                lastCompactHeight = AdaptiveOverlaySizing.activeHeight(
+                    display.safe, display.bounds,
+                    root.measuredHeight.coerceAtLeast(1) - verticalPadding, verticalPadding
+                )
             }
             val entries = reader.entries()
             val versionChanged = adapterVersion != state.historyVersion
@@ -792,6 +869,14 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             updateTextViews(state, expanded)
         }
 
+        private fun setCompactViewportWidth(width: Int) {
+            val lp = compactFlow.layoutParams
+            if (lp.width != width) {
+                lp.width = width
+                compactFlow.layoutParams = lp
+            }
+        }
+
         private fun updateTextViews(state: OverlayReadState, expanded: Boolean) {
             val entries = adapter.entries
             if (expanded) {
@@ -807,59 +892,54 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 listEmpty.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
                 return
             }
+            if (state.idleVisible) {
+                statusRow.visibility = View.GONE
+                compactReturn.visibility = View.GONE
+                statusText.text = ""
+                compactFlow.bind(emptyList(), style.fontSp, style.showTranslation)
+                return
+            }
             val showStatus = !state.following || state.notice != null
             statusRow.visibility = if (showStatus) View.VISIBLE else View.GONE
             statusText.text = if (!state.following) {
                 CaptionPresentation.readingStatus(false, state.unreadFinals, state.notice) ?: "回看"
             } else state.notice.orEmpty()
             compactReturn.visibility = if (!state.following) View.VISIBLE else View.GONE
-            liveView.textSize = style.fontSp.toFloat()
-            sourceView.textSize = style.fontSp.toFloat()
-            targetView.textSize = style.fontSp.toFloat()
-            if (state.showLivePartial && state.livePartial.isNotEmpty()) {
-                liveView.visibility = View.VISIBLE
-                liveView.text = state.livePartial
-                liveView.contentDescription = "实时原文"
-            } else {
-                liveView.visibility = View.GONE
-                liveView.text = ""
+            val draft = state.liveDraft ?: history.snapshot().liveDraft
+            val items = ArrayList<CompactCaptionItem>()
+            for (entry in reader.entries()) {
+                val key = if (entry.utteranceId > 0) "u:${entry.utteranceId}" else "s:${entry.seq}"
+                val translation = CaptionPresentation.translation(entry, style.showTranslation).text
+                items += CompactCaptionItem(key, entry.original, translation, false)
             }
-            val entry = state.displayedEntry
-            if (entry != null) {
-                sourceView.visibility = View.VISIBLE
-                sourceView.text = entry.original
-                sourceView.contentDescription = if (state.following) "上句原文" else "回看原文"
-                val translation = CaptionPresentation.translation(entry, style.showTranslation)
-                when {
-                    translation.text != null -> {
-                        targetView.visibility = View.VISIBLE
-                        targetView.text = translation.text
-                        targetView.setTextColor(TRANSLATION_GREEN)
-                        targetView.typeface = Typeface.create("sans-serif-medium",
-                            if (translation.preview) Typeface.ITALIC else Typeface.NORMAL)
-                        targetView.alpha = if (translation.preview) 0.82f else 1f
-                        targetView.contentDescription = if (translation.preview) "译文预览" else "译文"
-                    }
-                    translation.hint != null -> {
-                        targetView.visibility = View.VISIBLE
-                        targetView.text = translation.hint
-                        targetView.setTextColor(HINT_COLOR)
-                        targetView.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                        targetView.alpha = 1f
-                        targetView.contentDescription = "翻译状态"
-                    }
-                    else -> {
-                        targetView.visibility = View.GONE
-                        targetView.text = ""
-                    }
+            if (draft != null) {
+                val key = "u:${draft.utteranceId}"
+                val replacement = CompactCaptionItem(
+                    key, draft.source,
+                    if (style.showTranslation) draft.translation else null,
+                    draft = true
+                )
+                val at = items.indexOfFirst { it.key == key }
+                if (at >= 0) items[at] = replacement else items += replacement
+            } else {
+                val partial = history.snapshot().partial
+                if (partial.isNotEmpty()) {
+                    items.removeAll { it.key == "live" }
+                    items += CompactCaptionItem("live", partial, null, true)
                 }
-            } else {
-                sourceView.visibility = View.GONE
-                sourceView.text = ""
-                targetView.visibility = View.GONE
-                targetView.text = ""
             }
+            compactFlow.bind(items, style.fontSp, style.showTranslation)
         }
+
+        fun onCompactScrollStart(deltaX: Float) = compactFlow.beginUserScroll(deltaX)
+
+        fun onCompactScrollBy(deltaX: Float) = compactFlow.scrollBy(deltaX)
+
+        fun onCompactScrollEnd(velocityX: Float) = compactFlow.endUserScroll(velocityX)
+
+        fun onCompactScrollCancel() = compactFlow.cancelUserScroll()
+
+        fun onCompactTapAdvance() = compactFlow.advanceSmooth()
 
         private fun scrollToSeq(seq: Long?, offset: Int): Boolean {
             val index = adapter.entries.indexOfFirst { it.seq == seq }
@@ -881,14 +961,18 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             captionHeight: Int
         ): Boolean {
             var ok = true
-            if (state.mainVisible) {
+            if (state.mainVisible || state.idleVisible) {
                 val params = mainParams ?: overlayParams(captionWidth, captionHeight).also { mainParams = it }
                 params.width = captionWidth
                 params.height = captionHeight
                 params.x = frame.caption.left - display.bounds.left
                 params.y = frame.caption.top - display.bounds.top
-                params.alpha = minOf(style.opacity / 100f, maxOpacity, 0.78f)
+                params.alpha = AdaptiveOverlaySizing.alpha(
+                    state.idleVisible, style.opacity / 100f, maxOpacity
+                )
                 params.gravity = Gravity.TOP or Gravity.START
+                val dirty = !mainAttached || lastMainWidth != params.width || lastMainHeight != params.height ||
+                    lastMainX != params.x || lastMainY != params.y || lastMainAlpha != params.alpha
                 if (!mainAttached) {
                     try {
                         manager.addView(root, params)
@@ -898,13 +982,20 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                         mainAttached = false
                         ok = false
                     }
-                } else {
+                } else if (dirty) {
                     try {
                         manager.updateViewLayout(root, params)
                     } catch (failure: RuntimeException) {
                         DebugLog.warn("overlay.move_main_failed", failure.javaClass.simpleName)
                         ok = false
                     }
+                }
+                if (ok && mainAttached) {
+                    lastMainWidth = params.width
+                    lastMainHeight = params.height
+                    lastMainX = params.x
+                    lastMainY = params.y
+                    lastMainAlpha = params.alpha
                 }
                 if (Build.VERSION.SDK_INT < 30 && mainAttached) root.requestApplyInsets()
             } else if (mainAttached) {
@@ -915,6 +1006,11 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     DebugLog.warn("overlay.remove_failed", failure.javaClass.simpleName)
                 }
                 mainParams = null
+                lastMainWidth = -1
+                lastMainHeight = -1
+                lastMainX = Int.MIN_VALUE
+                lastMainY = Int.MIN_VALUE
+                lastMainAlpha = Float.NaN
             }
             if (!ok) return false
             val desired = frame.buttons.associateBy { it.kind }
@@ -943,6 +1039,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             private val circle = TextView(ui)
             private val params = overlayParams(touchPx, touchPx)
             private var attached = false
+            private var lastSlot: ButtonSlot? = null
+            private var lastDisplayBounds: ScreenRect? = null
 
             init {
                 buttonRoot.isClickable = true
@@ -974,10 +1072,13 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 params.y = slot.rect.top - display.bounds.top
                 params.gravity = Gravity.TOP or Gravity.START
                 params.alpha = 1f
+                if (attached && lastSlot == slot && lastDisplayBounds == display.bounds) return true
                 return if (!attached) {
                     try {
                         manager.addView(buttonRoot, params)
                         attached = true
+                        lastSlot = slot
+                        lastDisplayBounds = display.bounds
                         true
                     } catch (failure: RuntimeException) {
                         DebugLog.warn("overlay.add_button_failed", failure.javaClass.simpleName)
@@ -986,6 +1087,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     }
                 } else try {
                     manager.updateViewLayout(buttonRoot, params)
+                    lastSlot = slot
+                    lastDisplayBounds = display.bounds
                     true
                 } catch (failure: RuntimeException) {
                     DebugLog.warn("overlay.move_button_failed", failure.javaClass.simpleName)
@@ -996,6 +1099,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             fun remove() {
                 if (!attached) return
                 attached = false
+                lastSlot = null
+                lastDisplayBounds = null
                 try {
                     manager.removeViewImmediate(buttonRoot)
                 } catch (failure: RuntimeException) {

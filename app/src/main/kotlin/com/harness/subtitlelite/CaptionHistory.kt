@@ -19,7 +19,22 @@ internal data class CaptionEntry(
     val translation: String?,
     val translationState: TranslationState,
     val revision: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val utteranceId: Long = 0
+)
+
+/** 临时原文与可修订预译；seq 非空表示已由真实 F 接管，仍在正式译文完成前原位预览。 */
+internal data class CaptionDraft(
+    val utteranceId: Long,
+    val revision: Long,
+    val source: String,
+    val translation: String?,
+    val spanId: Long,
+    val requestId: Long,
+    val startByte: Int,
+    val endByte: Int,
+    val updatedAt: Long,
+    val seq: Long? = null
 )
 
 /** 实时视图一次读取这一份不可变快照，partial、定稿和它的译文不会来自不同的写入时刻。 */
@@ -39,7 +54,8 @@ internal data class CaptionLiveSnapshot(
     val overflowFirstSeq: Long?,
     val overflowLastSeq: Long?,
     val engineStopped: Boolean,
-    val closed: Boolean
+    val closed: Boolean,
+    val liveDraft: CaptionDraft? = null
 )
 
 /** 回看列表只在段落内容、译文终态或译文状态可见变化时换代；流式 T 不改这个版本。 */
@@ -85,9 +101,15 @@ internal class CaptionHistory(translationEnabled: Boolean) {
     private var overflowDropped = 0L
     private var overflowFirstSeq: Long? = null
     private var overflowLastSeq: Long? = null
+    private var draft: CaptionDraft? = null
+    private val utterancesToSeq = LinkedHashMap<Long, Long>()
 
     /** 最近一次 onRefined 是否实际改了显示原文；只供采集线程读取效果。 */
     var lastRefineChanged: Boolean = false
+        private set
+
+    /** 最近一次草稿译文是否真正更新了实时视图。 */
+    var lastDraftAccepted: Boolean = false
         private set
 
     @Volatile
@@ -108,6 +130,9 @@ internal class CaptionHistory(translationEnabled: Boolean) {
         if (closed || engineStopped || translationEnabled == enabled) return
         translationEnabled = enabled
         if (!enabled) {
+            if (draft?.translation != null) {
+                draft = draft?.copy(translation = null)
+            }
             var changed = false
             for ((seq, entry) in entries.toList()) {
                 if (entry.translationState == TranslationState.WAITING ||
@@ -127,8 +152,29 @@ internal class CaptionHistory(translationEnabled: Boolean) {
     }
 
     @Synchronized
-    fun onPartial(text: String, now: Long): Boolean {
-        if (closed || engineStopped || text == partial) return false
+    fun onPartial(text: String, now: Long, utteranceId: Long = 0, revision: Long = 0): Boolean {
+        if (closed || engineStopped || text.isBlank()) return false
+        if (utteranceId > 0) {
+            if (utterancesToSeq.containsKey(utteranceId)) return false
+            val current = draft
+            if (current != null && current.utteranceId == utteranceId) {
+                if (revision < current.revision) return false
+                if (revision == current.revision && text == current.source) return false
+                // 新词追加时上一前缀译文仍可显示，等整句新前缀结果到达再原位替换；
+                // 只有已译前缀被改词/删除时才清空，避免旧译文挂到不同原文上。
+                val prefixGrew = current.translation != null && text.startsWith(current.source)
+                draft = current.copy(
+                    source = text, revision = revision,
+                    translation = if (revision == current.revision || prefixGrew) current.translation else null,
+                    updatedAt = now
+                )
+            } else {
+                draft = CaptionDraft(utteranceId, revision, text, null, 0, 0, 0, 0, now)
+            }
+        } else {
+            if (text == partial) return false
+            draft = null
+        }
         partial = text
         partialRevision++
         publishLive()
@@ -136,7 +182,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
     }
 
     @Synchronized
-    fun onFinal(seq: Long, original: String, now: Long): Boolean {
+    fun onFinal(seq: Long, original: String, now: Long, utteranceId: Long = 0, revision: Long = 0): Boolean {
         if (closed || engineStopped || seq <= lastFinalSeq || original.isBlank()) return false
         entries[lastFinalSeq]?.let { previous ->
             if (previous.translationState == TranslationState.WAITING ||
@@ -154,8 +200,24 @@ internal class CaptionHistory(translationEnabled: Boolean) {
             partial = ""
             partialRevision++
         }
+        val owned = if (utteranceId > 0) {
+            draft?.takeIf { it.utteranceId == utteranceId }
+                ?: CaptionDraft(utteranceId, revision, original, null, 0, 0, 0, 0, now, seq)
+        } else null
+        if (utteranceId > 0) utterancesToSeq[utteranceId] = seq
         val initial = if (translationEnabled) TranslationState.WAITING else TranslationState.ORIGINAL_ONLY
-        entries[seq] = CaptionEntry(seq, original, null, initial, 0, now)
+        val preview = owned?.translation?.takeIf {
+            translationEnabled && (revision == 0L || revision == owned.revision)
+        }
+        entries[seq] = CaptionEntry(
+            seq, original, preview,
+            if (preview != null) TranslationState.TRANSLATING else initial,
+            0, now, utteranceId
+        )
+        draft = owned?.copy(
+            source = original, seq = seq, updatedAt = now, translation = preview,
+            revision = if (revision > owned.revision) revision else owned.revision
+        )
         lastFinalSeq = seq
         finalCount++
         while (entries.size > CAPACITY) {
@@ -175,6 +237,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
         val entry = entries[seq] ?: return false
         if (entry.translationState == TranslationState.COMPLETE) return false
         if (entry.original == original || original.isBlank()) return false
+        if (draft?.seq == seq) draft = null
         val state = when (entry.translationState) {
             TranslationState.WAITING, TranslationState.TRANSLATING ->
                 if (translationEnabled) TranslationState.WAITING else TranslationState.ORIGINAL_ONLY
@@ -212,6 +275,49 @@ internal class CaptionHistory(translationEnabled: Boolean) {
         return true
     }
 
+    /**
+     * V 只更新与当前草稿同段、同源版本且字节范围有效的内存快照。
+     * 不创建 CaptionEntry、不增加未读、不改变 200 条历史或其版本；D 移除草稿后迟到的 V 被忽略。
+     */
+    @Synchronized
+    fun onDraftTranslation(
+        utteranceId: Long, spanId: Long, revision: Long, requestId: Long,
+        startByte: Int, endByte: Int, text: String, now: Long
+    ): Boolean {
+        lastDraftAccepted = false
+        if (closed || engineStopped || !translationEnabled || text.isBlank()) return false
+        val current = draft ?: return false
+        if (current.utteranceId != utteranceId || current.revision != revision) return false
+        if (spanId <= 0 || spanId < current.spanId || requestId < current.requestId) return false
+        val bytes = current.source.toByteArray(Charsets.UTF_8).size
+        if (startByte < 0 || endByte < startByte || endByte > bytes) return false
+        val translation = CaptionText.clamp(text)
+        if (translation.isBlank()) return false
+        if (spanId == current.spanId && requestId == current.requestId &&
+            translation == current.translation) return false
+        val next = current.copy(
+            spanId = spanId, requestId = requestId, startByte = startByte, endByte = endByte,
+            translation = translation, updatedAt = now
+        )
+        val seq = current.seq
+        if (seq != null) {
+            val entry = entries[seq] ?: return false
+            if (entry.translationState != TranslationState.WAITING &&
+                entry.translationState != TranslationState.TRANSLATING
+            ) return false
+            entries[seq] = entry.copy(
+                translation = next.translation,
+                translationState = TranslationState.TRANSLATING,
+                revision = entry.revision + 1,
+                updatedAt = now
+            )
+        }
+        draft = next
+        lastDraftAccepted = true
+        if (seq != null) touchHistory() else publishLive()
+        return true
+    }
+
     @Synchronized
     fun onTranslationStatus(seq: Long, code: String, now: Long): Boolean {
         if (closed || engineStopped) return false
@@ -233,6 +339,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
                 revision = entry.revision + 1,
                 updatedAt = now
             )
+            if (draft?.seq == seq) draft = null
             touchHistory()
             return true
         }
@@ -266,6 +373,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
             revision = entry.revision + 1,
             updatedAt = now
         )
+        if (draft?.seq == seq) draft = null
         touchHistory()
         return true
     }
@@ -280,6 +388,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
             partialRevision++
             changed = true
         }
+        draft = null
         for ((seq, entry) in entries.toList()) {
             if (entry.translationState == TranslationState.WAITING ||
                 entry.translationState == TranslationState.TRANSLATING
@@ -311,6 +420,8 @@ internal class CaptionHistory(translationEnabled: Boolean) {
         if (closed) return
         closed = true
         entries.clear()
+        draft = null
+        utterancesToSeq.clear()
         partial = ""
         lastFinalSeq = 0L
         finalCount = 0L
@@ -320,6 +431,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
         overflowFirstSeq = null
         overflowLastSeq = null
         engineStopped = false
+        lastDraftAccepted = false
         version++
         listView = buildView()
         liveSnapshot = buildLive()
@@ -368,6 +480,7 @@ internal class CaptionHistory(translationEnabled: Boolean) {
         overflowFirstSeq = overflowFirstSeq,
         overflowLastSeq = overflowLastSeq,
         engineStopped = engineStopped,
-        closed = closed
+        closed = closed,
+        liveDraft = draft
     )
 }

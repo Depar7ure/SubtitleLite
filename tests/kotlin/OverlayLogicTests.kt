@@ -42,10 +42,9 @@ private fun gestureTests() {
             val g = detector(GestureMode.DIRECT)
             g.onDown(7, 300f, 100f, 1000L)
             val targetX = if (right) 330f else 270f
-            expect(emptyList<GestureEffect>(), g.onMove(7, targetX, 102f), "claim horizontal swipe")
+            expect(listOf(GestureEffect.ScrollStart(targetX - 300f)), g.onMove(7, targetX, 102f), "claim continuous horizontal scroll")
             expect(emptyList<GestureEffect>(), g.onLongPress(2000L), "horizontal swipe cancels long press")
-            expect(listOf(GestureEffect.Swipe(if (right) SwipeDirection.OLDER else SwipeDirection.NEWER)),
-                g.onUp(7, targetX, 102f), "one swipe $index")
+            expect(listOf(GestureEffect.ScrollEnd), g.onUp(7, targetX, 102f), "continue after claim $index")
         }
         val vertical = detector(GestureMode.DIRECT)
         vertical.onDown(1, 100f, 100f, 0)
@@ -55,16 +54,16 @@ private fun gestureTests() {
         val cancelled = detector(GestureMode.DIRECT)
         cancelled.onDown(1, 100f, 100f, 0)
         cancelled.onMove(1, 130f, 100f)
-        expect(emptyList<GestureEffect>(), cancelled.cancel(), "system cancel releases claimed swipe without action")
+        expect(listOf(GestureEffect.ScrollCancel), cancelled.cancel(), "system cancel releases claimed scroll without action")
         expect(emptyList<GestureEffect>(), cancelled.onUp(1, 130f, 100f), "late up after cancel does nothing")
     }
     test("A4 固定只翻段零位移，移动态无需长按即拖且本次只拖一次") {
         repeat(10) { index ->
             val fixed = detector(GestureMode.FIXED)
             fixed.onDown(3, 200f, 100f, 5000L)
-            fixed.onMove(3, 240f, 104f)
+            expect(listOf(GestureEffect.ScrollStart(40f)), fixed.onMove(3, 240f, 104f), "fixed scroll claim $index")
             expect(emptyList<GestureEffect>(), fixed.onLongPress(6000L), "fixed never haptics or starts drag")
-            expect(listOf(GestureEffect.Swipe(SwipeDirection.OLDER)), fixed.onUp(3, 240f, 104f), "fixed swipe $index")
+            expect(listOf(GestureEffect.ScrollEnd), fixed.onUp(3, 240f, 104f), "fixed scroll ends $index")
 
             val held = detector(GestureMode.FIXED)
             held.onDown(3, 200f, 100f, 0)
@@ -130,13 +129,16 @@ private fun readerBasicTimers() {
         val reader = OverlayReader(timeline.history, 7_000L)
         var state = reader.observe(1_000)
         check(!state.mainVisible && !state.controlsVisible, "empty session no window")
+        check(state.idleVisible, "empty session shows near-transparent adaptive idle panel")
         timeline.wire("P\tHELLO. i AM", 1_000)
         state = reader.observe(1_000)
         check(state.mainVisible && state.showLivePartial && state.livePartial == "Hello. I am", "first partial shown formatted")
+        check(!state.idleVisible, "text replaces idle state")
         check(!state.onlyExpandButton && state.displayedEntry == null, "no history from P")
         check(reader.observe(7_999).mainVisible, "just before 7s")
         state = reader.observe(8_000)
         check(!state.mainVisible && !state.controlsVisible, "exact expiry with no history hides all")
+        check(state.idleVisible, "expiry returns to idle panel")
         timeline.wire("P\tHELLO THERE", 9_000)
         state = reader.observe(9_000)
         check(state.showLivePartial && state.livePartial == "Hello there", "new partial restarts own timer")
@@ -146,6 +148,7 @@ private fun readerBasicTimers() {
         check(reader.observe(16_999).mainVisible, "final pair before expiry")
         state = reader.observe(17_000)
         check(!state.mainVisible && state.onlyExpandButton && state.controlsVisible, "silent keeps amplify with history")
+        check(state.idleVisible, "silent history state keeps only idle panel and amplify")
         reader.setExpanded(true)
         reader.returnLive()
         state = reader.observe(17_000)
@@ -424,10 +427,221 @@ private fun geometryTests() {
     }
 }
 
+private fun compactViewportTests() {
+    test("U1 双行按实际测量宽度比例联动，可停在25/50/75%并可反向") {
+        val viewport = CompactViewportState(width = 900f, gap = 12f)
+        viewport.update(listOf(CompactBlock("u:1", sourceWidth = 2100f, targetWidth = 1200f)))
+        expect(1200f, viewport.maximum, "L=max(2100-900,1200-900)")
+        viewport.beginUserScroll()
+        for ((offset, source, target) in listOf(
+            Triple(300f, -300f, -75f),
+            Triple(600f, -600f, -150f),
+            Triple(900f, -900f, -225f),
+            Triple(1200f, -1200f, -300f)
+        )) {
+            viewport.scrollBy(viewport.offset - offset)
+            val placement = viewport.placements().single()
+            near(source, placement.sourceX, 0.01f, "source at $offset")
+            near(target, placement.targetX, 0.01f, "target follows proportion at $offset")
+        }
+        viewport.scrollBy(-600f) // finger left -> reveal newer content; already at end stays bounded
+        near(1200f, viewport.offset, 0.01f, "bounded end")
+        viewport.scrollBy(600f) // right -> back to middle, not snapped to sentence start
+        near(600f, viewport.offset, 0.01f, "reverse to middle")
+        viewport.scrollBy(650f)
+        near(0f, viewport.offset, 0.01f, "older end bounded non-looping")
+        viewport.scrollBy(-310f)
+        near(310f, viewport.offset, 0.01f, "arbitrary position not sentence start")
+    }
+
+    test("U1 短译文不先出屏，跨多段共同平移无空白，反向往返不丢字") {
+        val blocks = listOf(
+            CompactBlock("a", 1000f, 500f),
+            CompactBlock("b", 1400f, 1300f),
+            CompactBlock("c", 300f, 1000f)
+        )
+        val viewport = CompactViewportState(900f, 12f)
+        viewport.update(blocks)
+        expect(724f, viewport.maximum, "L1=100 gap12 L2=500 gap12 L3=100")
+        viewport.beginUserScroll()
+        viewport.scrollBy(viewport.offset - 108f) // near end of first block's shared cross-gap
+        val crossing = viewport.placements()
+        expect(2, crossing.size, "only neighbor crosses")
+        check(crossing.any { it.index == 0 && it.inCrossGap } && crossing.any { it.index == 1 && it.inCrossGap }, "both old and new visible")
+        near(900f, crossing.first { it.index == 1 }.sourceX, 8f, "next enters from right without blank")
+        for (offset in listOf(50f, 99f, 106f, 112f, 250f, 500f, 612f, 620f, 700f, 724f)) {
+            viewport.scrollBy(viewport.offset - offset)
+            val p = viewport.placements()
+            check(p.isNotEmpty() && p.size <= 2, "bounded placements at $offset: $p")
+            check(p.all { it.index in blocks.indices }, "valid block index")
+            check(p.any { it.sourceX < 900f && it.sourceX + blocks[it.index].sourceWidth > 0f }, "no empty viewport at $offset")
+        }
+        viewport.scrollBy(viewport.offset - 500f)
+        val forward = viewport.snapshot()
+        viewport.scrollBy(320f)
+        viewport.scrollBy(-320f)
+        val back = viewport.snapshot()
+        near(forward.offset, back.offset, 0.01f, "reverse returns exact coordinate")
+        expect(forward.placements.map { it.index }.toSet(), back.placements.map { it.index }.toSet(), "same glyph window")
+    }
+
+    test("U1 长度0.5/1/3/10视口及零行程短段连续衔接") {
+        for (factor in listOf(0.5f, 1f, 3f, 10f)) {
+            val viewport = CompactViewportState(900f, 12f)
+            val source = 900f * factor
+            viewport.update(listOf(CompactBlock("x", source, source * 0.6f)))
+            expect(maxOf(0f, source - 900f), viewport.maximum, "factor $factor")
+            if (source > 900f) {
+                viewport.beginUserScroll()
+                viewport.scrollBy(viewport.offset - viewport.maximum / 2f)
+                check(viewport.offset > 0f && viewport.offset < viewport.maximum, "middle readable $factor")
+            }
+        }
+        val v = CompactViewportState(900f, 12f)
+        v.update(listOf(CompactBlock("short", 300f, 200f), CompactBlock("long", 1800f, 0f)))
+        expect(912f, v.maximum, "short block adds zero travel, no forced dwell")
+        v.beginUserScroll()
+        v.scrollBy(v.offset)
+        near(0f, v.placements().single().sourceX, 0.01f, "short segment visible at its coordinate")
+        v.scrollBy(-6f)
+        val gap = v.placements()
+        expect(2, gap.size, "short -> long cross gap keeps both")
+        check(gap.any { it.inCrossGap }, "cross-gap state")
+    }
+
+    test("U2/U4 手动回看不被更新拉回；P→F 同键；定稿与宽度变化保持段内比例") {
+        val viewport = CompactViewportState(900f, 12f)
+        viewport.update(listOf(
+            CompactBlock("older", 1600f, 1200f),
+            CompactBlock("u:4", 2000f, 1400f)
+        ))
+        check(viewport.following, "starts following")
+        val max = viewport.maximum
+        viewport.beginUserScroll()
+        // 第二段起点 = 第一段行程700 + gap12；目标在第二段行程的中点。
+        val target = 712f + (maxOf(2000f, 1400f) - 900f) * 0.5f
+        viewport.scrollBy(viewport.offset - target)
+        val held = viewport.snapshot()
+        expect("u:4", held.anchorKey, "glyph anchor in current draft")
+        near(0.5f, held.anchorFraction, 0.01f, "mid-segment fraction")
+        // 新 V 增长译宽、更多 P 更新原宽，以及 F 将同一 u:4 转正式段，都不抢位。
+        viewport.update(listOf(
+            CompactBlock("older", 1600f, 1200f),
+            CompactBlock("u:4", 2300f, 1800f),
+            CompactBlock("u:5", 1600f, 1200f)
+        ))
+        check(!viewport.following, "update never turns manual following back on")
+        expect("u:4", viewport.snapshot().anchorKey, "same key P->F")
+        near(0.5f, viewport.snapshot().anchorFraction, 0.01f, "anchor fraction retained after width growth")
+        val before = viewport.offset
+        viewport.resize(650f)
+        near(0.5f, viewport.snapshot().anchorFraction, 0.01f, "resize keeps glyph fraction")
+        check(before != viewport.offset, "layout recomputed by actual width")
+        // 新数据使最大 offset 增大也不会把手动读者拉回末端。
+        check(viewport.offset < viewport.maximum, "still in middle")
+        viewport.returnLive()
+        check(viewport.following && kotlin.math.abs(viewport.offset - viewport.maximum) < 0.01f, "return live reaches tail")
+    }
+
+    test("U2 到末端不等于回实时：继续向更新方向滑并抬手才恢复；淘汰锚点定位最旧") {
+        val viewport = CompactViewportState(900f, 12f)
+        val one = listOf(CompactBlock("first", 1800f, 1500f))
+        viewport.update(one)
+        viewport.beginUserScroll()
+        viewport.scrollBy(viewport.offset - 400f)
+        check(!viewport.following, "middle manual")
+        viewport.scrollBy(-(viewport.maximum - 400f))
+        near(viewport.maximum, viewport.offset, 0.01f, "reached end")
+        viewport.endUserScroll()
+        check(!viewport.following, "reaching end does not auto follow")
+        viewport.update(listOf(
+            CompactBlock("evicted", 1600f, 1600f),
+            CompactBlock("remaining-oldest", 1200f, 500f),
+            CompactBlock("latest", 2200f, 0f)
+        ))
+        expect("evicted", viewport.snapshot().anchorKey, "missing anchor moves to remaining oldest")
+        check(!viewport.following, "eviction does not jump to live")
+        // 在末端主动继续向更新方向滑，然后抬手恢复实时。
+        viewport.scrollBy(0.1f) // move older a little
+        viewport.scrollBy(-(viewport.maximum - viewport.offset) - 8f) // intentionally overscroll newer
+        near(viewport.maximum, viewport.offset, 0.01f, "clamped at end")
+        viewport.endUserScroll()
+        check(viewport.following, "continued newer pull then release returns live")
+    }
+}
+
+private fun continuousGestureTests() {
+    test("U3 横滑认领后连续位移、途中反向、取消不补点按或移窗") {
+        val g = detector(GestureMode.DIRECT)
+        g.onDown(1, 300f, 100f, 1000)
+        expect(listOf(GestureEffect.ScrollStart(-20f)), g.onMove(1, 280f, 101f), "claim")
+        expect(listOf(GestureEffect.ScrollBy(-30f)), g.onMove(1, 250f, 101f), "continuous displacement")
+        expect(listOf(GestureEffect.ScrollBy(45f)), g.onMove(1, 295f, 101f), "reverse mid-gesture")
+        expect(emptyList<GestureEffect>(), g.onLongPress(5000), "long press timer cancelled")
+        expect(listOf(GestureEffect.ScrollEnd), g.onUp(1, 295f, 101f), "end only, no swipe/tap")
+        expect(listOf(GestureEffect.ScrollCancel), {"x"}.let { _ -> g.onDown(2, 100f, 100f, 1); g.onMove(2, 80f, 100f); g.cancel() }, "cancel")
+        check(g.onUp(2, 80f, 100f).isEmpty(), "late up has no effect")
+    }
+}
+
+private fun adaptiveOverlayPolicyTests() {
+    test("自适应悬浮窗：无字2085×100近透明；屏幕限宽、竖屏高≤695/横屏≤316") {
+        val portrait = DisplayGeometry(ScreenRect(0, 0, 1264, 2780), ScreenRect(0, 140, 1264, 2724))
+        val landscape = DisplayGeometry(ScreenRect(0, 0, 2780, 1264), ScreenRect(0, 0, 2780, 1264))
+        val idlePortrait = AdaptiveOverlaySizing.idle(portrait.safe, portrait.bounds)
+        expect(1264, idlePortrait.width, "portrait idle target clamps 2085 to usable width")
+        expect(100, idlePortrait.height, "idle height")
+        near(0.10f, idlePortrait.alpha, 0.0001f, "near-transparent idle alpha")
+        check(idlePortrait.idle, "idle flag")
+        val idleLandscape = AdaptiveOverlaySizing.idle(landscape.safe, landscape.bounds)
+        expect(2085, idleLandscape.width, "landscape idle uses 2085 target")
+        expect(100, idleLandscape.height, "landscape idle height")
+        near(0.10f, idleLandscape.alpha, 0.0001f, "landscape idle alpha")
+        expect(2000, AdaptiveOverlaySizing.idle(ScreenRect(0, 0, 2000, 1200), landscape.bounds).width,
+            "real usable width narrower than 2085 still wins")
+        expect(100, AdaptiveOverlaySizing.idle(ScreenRect(0, 0, 1264, 200), portrait.bounds).height,
+            "idle height remains 100 when safe area permits")
+        expect(60, AdaptiveOverlaySizing.idle(ScreenRect(0, 0, 1264, 60), portrait.bounds).height,
+            "tiny safe height clamps idle")
+
+        expect(695, AdaptiveOverlaySizing.heightLimit(portrait.bounds), "portrait height cap")
+        expect(316, AdaptiveOverlaySizing.heightLimit(landscape.bounds), "landscape height cap")
+    }
+    test("自适应悬浮窗：文本长→宽高增长，Alpha提高，超过上限仍受约束") {
+        val portrait = DisplayGeometry(ScreenRect(0, 0, 1264, 2780), ScreenRect(0, 140, 1264, 2724))
+        val landscape = DisplayGeometry(ScreenRect(0, 0, 2780, 1264), ScreenRect(0, 0, 2780, 1264))
+        val shortW = AdaptiveOverlaySizing.activeWidth(portrait.safe.width, 24f, 98, 560)
+        val mediumW = AdaptiveOverlaySizing.activeWidth(portrait.safe.width, 700f, 98, 560)
+        val longW = AdaptiveOverlaySizing.activeWidth(portrait.safe.width, 3000f, 98, 560)
+        expect(560, shortW, "short sentence shrinks to min readable width")
+        expect(798, mediumW, "medium sentence grows by measured width")
+        expect(1264, longW, "portrait width never exceeds screen")
+        expect(2085, AdaptiveOverlaySizing.activeWidth(landscape.safe.width, 5000f, 98, 560),
+            "landscape width never exceeds 2085")
+        expect(166, AdaptiveOverlaySizing.activeHeight(portrait.safe, portrait.bounds, 144, 22), "short active height")
+        expect(375, AdaptiveOverlaySizing.activeHeight(portrait.safe, portrait.bounds, 353, 22),
+            "more wrapped lines grow height")
+        expect(695, AdaptiveOverlaySizing.activeHeight(portrait.safe, portrait.bounds, 2000, 22),
+            "portrait max height")
+        expect(316, AdaptiveOverlaySizing.activeHeight(landscape.safe, landscape.bounds, 2000, 22),
+            "landscape max height")
+        expect(100, AdaptiveOverlaySizing.activeHeight(portrait.safe, portrait.bounds, 20, 10), "active floor")
+        near(0.78f, AdaptiveOverlaySizing.alpha(false, 0.78f, 0.80f), 0.0001f, "default active alpha")
+        near(0.50f, AdaptiveOverlaySizing.alpha(false, 0.50f, 0.78f), 0.0001f, "configured lower active alpha still raised")
+        near(0.60f, AdaptiveOverlaySizing.alpha(false, 0.78f, 0.60f), 0.0001f, "touch obscuring cap respected")
+        near(0.10f, AdaptiveOverlaySizing.alpha(true, 0.78f, 0.78f), 0.0001f, "idle dominant alpha")
+        check(AdaptiveOverlaySizing.alpha(false, 0.50f, 0.78f) >
+            AdaptiveOverlaySizing.alpha(true, 0.50f, 0.78f), "input raises Alpha")
+    }
+}
+
 fun main() {
     gestureTests()
     readerBasicTimers()
     readerReadingAndEviction()
     geometryTests()
+    compactViewportTests()
+    continuousGestureTests()
+    adaptiveOverlayPolicyTests()
     finishTests("overlay-logic")
 }

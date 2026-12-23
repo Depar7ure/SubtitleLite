@@ -40,6 +40,9 @@ internal fun near(expected: Double, actual: Double, tolerance: Double, label: St
     }
 }
 
+internal fun near(expected: Float, actual: Float, tolerance: Float, label: String) =
+    near(expected.toDouble(), actual.toDouble(), tolerance.toDouble(), label)
+
 internal data class WireVector(val name: String, val kind: String, val payload: String, val wire: String)
 
 internal fun unescape(value: String): String {

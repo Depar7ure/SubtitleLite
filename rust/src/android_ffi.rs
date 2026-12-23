@@ -76,6 +76,7 @@ unsafe extern "C" fn subtitle_capture_enable_asr(
     target: i32,
     local: u8,
     refine: u8,
+    allow_cloud_draft: u8,
 ) -> u8 {
     if handle.is_null() || path.is_null() {
         return 0;
@@ -103,6 +104,7 @@ unsafe extern "C" fn subtitle_capture_enable_asr(
             target: target as u8,
             local: (local != 0).then(|| root.join("mt-plamo/model.gguf")),
             refine: (refine != 0).then(|| root.join("final-sense")),
+            allow_cloud_draft: allow_cloud_draft != 0,
         },
     );
     if session.asr.is_some() {
@@ -149,5 +151,27 @@ unsafe extern "C" fn subtitle_cloud_result(
     let (session, data) = unsafe { (&*handle, std::slice::from_raw_parts(bytes, len)) };
     if let Some(worker) = &session.asr {
         worker.cloud(id, String::from_utf8_lossy(data).into_owned(), done != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn subtitle_cloud_draft_result(
+    handle: *const Session,
+    request_id: u64,
+    bytes: *const u8,
+    len: usize,
+    done: u8,
+) {
+    if handle.is_null() || bytes.is_null() || len > 16384 || request_id == 0 {
+        return;
+    }
+    // SAFETY: Kotlin 是会话唯一持有者，传入固定长度缓冲区；调用返回前不保留指针。
+    let (session, data) = unsafe { (&*handle, std::slice::from_raw_parts(bytes, len)) };
+    if let Some(worker) = &session.asr {
+        worker.cloud_draft(
+            request_id,
+            String::from_utf8_lossy(data).into_owned(),
+            done != 0,
+        );
     }
 }

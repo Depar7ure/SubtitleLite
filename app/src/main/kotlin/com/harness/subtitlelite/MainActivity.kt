@@ -193,8 +193,8 @@ class MainActivity : Activity() {
         translationSettings = addButton(mode, "翻译设置", 0) {
             startActivity(Intent(this, TranslationSettingsActivity::class.java))
         }
-        addText(options, "只看原文可关闭翻译。云端翻译只发送定稿文字，不上传音频。", 13, 4)
-        addText(options, "悬浮条可长按拖动，点按或横滑回看；放大后显示本次识别会话的译文列表，最多保留 200 段，停止即清空。", 13, 4)
+        addText(options, "只看原文可关闭翻译。云端翻译默认只发送定稿文字；只有单独勾选“允许云端预译未定稿片段”并确认后才会发送临时原文，均不上传音频。", 13, 4)
+        addText(options, "悬浮条可长按拖动；横滑连续滚读原译双行，可停在任意字词，也可跨句回看。放大后显示本次识别会话的译文列表，最多保留 200 段，停止即清空。", 13, 4)
         divider(options)
         val display = row(options, 8)
         overlaySwitch = Switch(this).apply {
@@ -388,7 +388,7 @@ class MainActivity : Activity() {
     private fun promptOverlay(startAfter: Boolean) {
         val allowed = OverlaySettings.allowed(this)
         val dialog = AlertDialog.Builder(this).setTitle("在其他应用上方显示字幕？")
-            .setMessage("悬浮字幕可拖动、点按或滑动回看，放大后可滚动译文列表。仅字幕条和圆键区域接收触摸，触区外仍交给下层播放器；字幕历史只在本次识别会话内保留。" +
+            .setMessage("悬浮字幕可长按拖动，横滑可连续滚读原译双行、手动回看并跨句；放大后可滚动译文列表。仅字幕条和圆键区域接收触摸，触区外仍交给下层播放器；字幕历史只在本次识别会话内保留。" +
                 if (allowed) "可随时从首页关闭。" else "请在系统设置中为 SubtitleLite 允许「显示在其他应用上层」，然后返回。")
             .setPositiveButton(if (allowed) "开启悬浮字幕" else "去授权") { _, _ ->
                 if (OverlaySettings.allowed(this)) {

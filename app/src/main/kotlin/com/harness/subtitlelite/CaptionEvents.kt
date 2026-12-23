@@ -16,8 +16,8 @@ internal object CaptionText {
 
 /** NativeCapture.pollAsr 的线协议；正文允许包含制表符，只能拆固定数量的分隔符。 */
 internal sealed interface NativeEvent {
-    data class Partial(val text: String) : NativeEvent
-    data class Final(val seq: Long, val text: String) : NativeEvent
+    data class Partial(val text: String, val utteranceId: Long = 0, val revision: Long = 0) : NativeEvent
+    data class Final(val seq: Long, val text: String, val utteranceId: Long = 0, val revision: Long = 0) : NativeEvent
     data class Refine(val seq: Long, val text: String) : NativeEvent
     data class Preview(val seq: Long, val text: String) : NativeEvent
     data class Status(val seq: Long, val code: String) : NativeEvent
@@ -25,6 +25,14 @@ internal sealed interface NativeEvent {
     data class CloudRequest(val seq: Long, val target: Int, val source: String) : NativeEvent
     data class EngineError(val code: String) : NativeEvent
     data class Overflow(val dropped: Long, val firstSeq: Long?, val lastSeq: Long?) : NativeEvent
+    data class Draft(
+        val utteranceId: Long, val spanId: Long, val revision: Long, val requestId: Long,
+        val startByte: Int, val endByte: Int, val text: String
+    ) : NativeEvent
+    data class DraftCloudRequest(
+        val requestId: Long, val utteranceId: Long, val revision: Long, val target: Int,
+        val startByte: Int, val endByte: Int, val source: String
+    ) : NativeEvent
 }
 
 internal object CaptionProtocol {
@@ -34,8 +42,43 @@ internal object CaptionProtocol {
         if (line.length < 2 || line[1] != '\t') return null
         val payload = line.substring(2)
         return when (line[0]) {
-            'P' -> NativeEvent.Partial(payload)
+            'P' -> {
+                if (payload.startsWith("u=")) {
+                    val split = payload.split('\t', limit = 3)
+                    if (split.size != 3) return null
+                    val utterance = split[0].removePrefix("u=").toLongOrNull() ?: return null
+                    val revision = split[1].removePrefix("r=").toLongOrNull() ?: return null
+                    if (utterance <= 0 || revision < 0) return null
+                    NativeEvent.Partial(split[2], utterance, revision)
+                } else NativeEvent.Partial(payload)
+            }
             'E' -> NativeEvent.EngineError(payload)
+            'V' -> {
+                val f = payload.split('\t', limit = 7)
+                if (f.size != 7) return null
+                val utterance = f[0].toLongOrNull() ?: return null
+                val span = f[1].toLongOrNull() ?: return null
+                val revision = f[2].toLongOrNull() ?: return null
+                val request = f[3].toLongOrNull() ?: return null
+                val start = f[4].toIntOrNull() ?: return null
+                val end = f[5].toIntOrNull() ?: return null
+                if (utterance <= 0 || span <= 0 || revision < 0 || request <= 0 ||
+                    start < 0 || end < start || f[6].isBlank()) return null
+                NativeEvent.Draft(utterance, span, revision, request, start, end, f[6])
+            }
+            'Q' -> {
+                val f = payload.split('\t', limit = 7)
+                if (f.size != 7) return null
+                val request = f[0].toLongOrNull() ?: return null
+                val utterance = f[1].toLongOrNull() ?: return null
+                val revision = f[2].toLongOrNull() ?: return null
+                val target = f[3].toIntOrNull() ?: return null
+                val start = f[4].toIntOrNull() ?: return null
+                val end = f[5].toIntOrNull() ?: return null
+                if (request <= 0 || utterance <= 0 || revision < 0 || target !in 1..2 ||
+                    start < 0 || end < start || f[6].isBlank()) return null
+                NativeEvent.DraftCloudRequest(request, utterance, revision, target, start, end, f[6])
+            }
             'F', 'R', 'T', 'S', 'D', 'C' -> {
                 val seqEnd = payload.indexOf('\t')
                 if (seqEnd <= 0) return null
@@ -43,7 +86,14 @@ internal object CaptionProtocol {
                 if (seq <= 0) return null
                 val rest = payload.substring(seqEnd + 1)
                 when (line[0]) {
-                    'F' -> NativeEvent.Final(seq, rest)
+                    'F' -> if (rest.startsWith("u=")) {
+                        val split = rest.split('\t', limit = 3)
+                        if (split.size != 3 || !split[1].startsWith("r=")) return null
+                        val utterance = split[0].removePrefix("u=").toLongOrNull() ?: return null
+                        val revision = split[1].removePrefix("r=").toLongOrNull() ?: return null
+                        if (utterance <= 0 || revision < 0) return null
+                        NativeEvent.Final(seq, split[2], utterance, revision)
+                    } else NativeEvent.Final(seq, rest)
                     'R' -> NativeEvent.Refine(seq, rest)
                     'T' -> NativeEvent.Preview(seq, rest)
                     'S' -> NativeEvent.Status(seq, rest)
@@ -77,6 +127,21 @@ internal object CaptionProtocol {
     }
 }
 
+internal enum class DraftRoute { NONE, LOCAL, CLOUD }
+
+/** 预译路由的授权边界：关闭翻译绝不发请求；旧云端授权永远不发送临时原文。 */
+internal object DraftRouting {
+    fun route(mode: Int, hasLocalModel: Boolean, cloudDraftConsent: Boolean): DraftRoute = when {
+        mode == 0 -> DraftRoute.NONE
+        hasLocalModel -> DraftRoute.LOCAL
+        mode == 2 && cloudDraftConsent -> DraftRoute.CLOUD
+        else -> DraftRoute.NONE
+    }
+
+    fun mayTransmitDraft(route: DraftRoute, cloudEnabled: Boolean, consentStillBound: Boolean): Boolean =
+        route == DraftRoute.CLOUD && cloudEnabled && consentStillBound
+}
+
 /** 一次事件经解析、限长与显示格式化后得到的单一结果，采集线程据此更新会话元数据。 */
 internal sealed interface CaptionEffect {
     data class PartialAccepted(val units: Int) : CaptionEffect
@@ -88,6 +153,10 @@ internal sealed interface CaptionEffect {
     data class CloudRequested(val seq: Long, val target: Int, val source: String) : CaptionEffect
     data class EngineStopped(val code: String) : CaptionEffect
     data class OverflowReported(val dropped: Long, val firstSeq: Long?, val lastSeq: Long?) : CaptionEffect
+    data class DraftApplied(val utteranceId: Long, val spanId: Long) : CaptionEffect
+    data class DraftCloudRequested(
+        val requestId: Long, val utteranceId: Long, val target: Int, val source: String
+    ) : CaptionEffect
     data object Ignored : CaptionEffect
 }
 
@@ -106,13 +175,13 @@ internal class CaptionTimeline(translationEnabled: Boolean) {
         is NativeEvent.Partial -> {
             val original = CaptionFormatter.format(CaptionText.clamp(event.text))
             if (original.isBlank()) CaptionEffect.Ignored
-            else if (history.onPartial(original, now)) CaptionEffect.PartialAccepted(original.length)
+            else if (history.onPartial(original, now, event.utteranceId, event.revision)) CaptionEffect.PartialAccepted(original.length)
             else CaptionEffect.Ignored
         }
         is NativeEvent.Final -> {
             val original = CaptionFormatter.format(CaptionText.clamp(event.text))
             if (original.isBlank()) CaptionEffect.Ignored
-            else if (history.onFinal(event.seq, original, now)) CaptionEffect.FinalAccepted(event.seq)
+            else if (history.onFinal(event.seq, original, now, event.utteranceId, event.revision)) CaptionEffect.FinalAccepted(event.seq)
             else CaptionEffect.Ignored
         }
         is NativeEvent.Refine -> {
@@ -148,5 +217,13 @@ internal class CaptionTimeline(translationEnabled: Boolean) {
             history.onOverflow(event.dropped, event.firstSeq, event.lastSeq, now)
             CaptionEffect.OverflowReported(event.dropped, event.firstSeq, event.lastSeq)
         }
+        is NativeEvent.Draft -> {
+            if (history.onDraftTranslation(event.utteranceId, event.spanId, event.revision,
+                    event.requestId, event.startByte, event.endByte, event.text, now))
+                CaptionEffect.DraftApplied(event.utteranceId, event.spanId)
+            else CaptionEffect.Ignored
+        }
+        is NativeEvent.DraftCloudRequest ->
+            CaptionEffect.DraftCloudRequested(event.requestId, event.utteranceId, event.target, event.source)
     }
 }

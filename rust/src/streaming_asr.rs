@@ -1,12 +1,13 @@
 use crate::event_queue::EventQueue;
 pub(crate) use crate::event_queue::MAX_EVENT_BYTES;
-use crate::postprocess::{Config, Lane, PostWorker};
+use crate::postprocess::{Config, DraftHandle, DraftService, Lane, PostWorker};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 const SAMPLE_RATE: i32 = 16_000;
 const VAD_TAIL_SAMPLES: usize = 7_680;
@@ -85,6 +86,7 @@ struct StreamingAsr {
     vad: Vad,
     seq: u64,
     segment: Vec<i16>,
+    started: Instant,
 }
 
 impl StreamingAsr {
@@ -125,6 +127,7 @@ impl StreamingAsr {
                 vad,
                 seq: 0,
                 segment: Vec::new(),
+                started: Instant::now(),
             })
         }
     }
@@ -135,6 +138,7 @@ impl StreamingAsr {
         results: &Results,
         cancelled: &AtomicBool,
         lane: Option<&Lane>,
+        draft: Option<&DraftHandle>,
     ) {
         if self.vad.segment_ended(pcm) {
             self.tail = Some(VAD_TAIL_SAMPLES);
@@ -170,11 +174,23 @@ impl StreamingAsr {
         let ended = endpoint || self.tail == Some(0);
         if decoded || ended {
             let text = self.text();
+            let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if ended {
                 let samples = std::mem::take(&mut self.segment);
                 if !text.is_empty() {
                     self.seq += 1;
-                    emit(results, "F", &format!("{}\t{text}", self.seq));
+                    let tagged = draft
+                        .and_then(|service| service.finalize(self.seq, &text, now_ms))
+                        .map(|(utterance, revision)| {
+                            format!("{}\tu={utterance}\tr={revision}\t{text}", self.seq)
+                        });
+                    emit(
+                        results,
+                        "F",
+                        tagged
+                            .as_deref()
+                            .unwrap_or(&format!("{}\t{text}", self.seq)),
+                    );
                     if let Some(post) = lane {
                         post.submit(self.seq, text, samples);
                     }
@@ -184,7 +200,10 @@ impl StreamingAsr {
                 self.last.clear();
                 self.tail = None;
             } else if !text.is_empty() && text != self.last {
-                emit(results, "P", &text);
+                let tagged = draft
+                    .and_then(|service| service.partial(&text, now_ms))
+                    .map(|(utterance, revision)| format!("u={utterance}\tr={revision}\t{text}"));
+                emit(results, "P", tagged.as_deref().unwrap_or(&text));
                 self.last = text;
             }
         }
@@ -234,6 +253,8 @@ pub struct Worker {
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     post: Option<PostWorker>,
+    draft: Option<DraftService>,
+    draft_handle: Option<DraftHandle>,
 }
 
 impl Worker {
@@ -242,14 +263,17 @@ impl Worker {
         let (audio, input) = mpsc::sync_channel::<Box<[i16]>>(AUDIO_CAPACITY);
         let (boot_tx, boot_rx) = mpsc::sync_channel(0);
         let results = Arc::new(Results::default());
+        let draft = DraftService::start(cfg.clone(), Arc::clone(&results));
+        let draft_handle = draft.as_ref().map(DraftService::handle);
         let post = if cfg.mode == 0 && cfg.refine.is_none() {
             None
         } else {
-            PostWorker::start(cfg, Arc::clone(&results))
+            PostWorker::start(cfg, Arc::clone(&results), draft_handle.clone())
         };
         let lane = post.as_ref().map(|p| Arc::clone(&p.lane));
         let cancelled = Arc::new(AtomicBool::new(false));
         let (flags, events) = (Arc::clone(&cancelled), Arc::clone(&results));
+        let asr_draft_handle = draft_handle.clone();
         let thread = thread::Builder::new()
             .name("subtitle-asr".to_owned())
             .spawn(move || {
@@ -272,7 +296,13 @@ impl Worker {
                     {
                         model.segment.extend_from_slice(&pcm);
                     }
-                    model.step(&normalized, &events, &flags, lane.as_deref());
+                    model.step(
+                        &normalized,
+                        &events,
+                        &flags,
+                        lane.as_deref(),
+                        asr_draft_handle.as_ref(),
+                    );
                 }
             })
             .ok()?;
@@ -282,6 +312,8 @@ impl Worker {
             cancelled,
             thread: Some(thread),
             post,
+            draft,
+            draft_handle,
         };
         if boot_rx.recv().ok()? {
             Some(worker)
@@ -315,12 +347,19 @@ impl Worker {
             post.lane.cloud_result(id, text, done);
         }
     }
+
+    pub fn cloud_draft(&self, id: u64, text: String, done: bool) {
+        if let Some(draft) = &self.draft_handle {
+            draft.cloud_result(id, text, done);
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.audio.take();
+        self.draft.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

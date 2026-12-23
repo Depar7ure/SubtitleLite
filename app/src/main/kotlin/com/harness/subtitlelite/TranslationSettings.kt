@@ -17,7 +17,8 @@ data class TranslationConfig internal constructor(
     val mode: Int,
     val target: Int,
     internal val service: CloudService? = null,
-    internal val timeoutSeconds: Int = 10
+    internal val timeoutSeconds: Int = 10,
+    val allowCloudDraft: Boolean = false
 ) {
     override fun toString() = "TranslationConfig(mode=$mode, target=$target)"
 }
@@ -104,7 +105,11 @@ object TranslationSettings {
         val profile = profile(context, selected(context))
         return try {
             check(prefs(context).getString("consent", null) == binding(profile))
-            resolve(context, profile, target, timeout(context), "")
+            val timeout = timeout(context)
+            resolve(context, profile, target, timeout, "").copy(
+                allowCloudDraft = prefs(context).getString("draft_consent", null) ==
+                    draftBinding(profile, target, timeout)
+            )
         } catch (_: Exception) {
             // 密钥丢失、被替换或授权失效时绝不退为匿名云端调用。
             TranslationConfig(1, target)
@@ -112,12 +117,16 @@ object TranslationSettings {
     }
 
     private fun binding(profile: Profile) = "v1:${profile.index}:${profile.base}"
+    private fun draftBinding(profile: Profile, target: Int, timeout: Int) =
+        "draft-v1:${binding(profile)}:$target:$timeout:${profile.model}"
 
     @Synchronized
     internal fun forgetKey(context: Context, index: Int) {
         val editor = prefs(context).edit().remove("key$index")
         // 删除使用中的密钥不能把服务静默改成匿名访问。
-        if (mode(context) == 2 && selected(context) == index) editor.putInt("mode", 1).remove("consent")
+        if (mode(context) == 2 && selected(context) == index) {
+            editor.putInt("mode", 1).remove("consent").remove("draft_consent")
+        }
         if (!editor.commit()) throw SettingError("未能删除密钥，请检查剩余空间。")
     }
 
@@ -139,8 +148,10 @@ object TranslationSettings {
     }
 
     @Synchronized
-    internal fun save(context: Context, mode: Int, target: Int, timeout: Int, profile: Profile?, replacement: String) {
-        val editor = prefs(context).edit().putInt("mode", mode).putInt("target", target).remove("consent")
+    internal fun save(context: Context, mode: Int, target: Int, timeout: Int, profile: Profile?, replacement: String,
+        allowCloudDraft: Boolean = false) {
+        val editor = prefs(context).edit().putInt("mode", mode).putInt("target", target)
+            .remove("consent").remove("draft_consent")
         if (mode == 2) {
             requireNotNull(profile)
             val cloud = requireNotNull(resolve(context, profile, target, timeout, replacement).service)
@@ -148,6 +159,7 @@ object TranslationSettings {
             editor.putInt("provider", i).putInt("timeout", timeout).putString("base$i", profile.base)
                 .putString("model$i", profile.model).putBoolean("http$i", cloud.endpoint.cleartext)
                 .putString("consent", binding(profile))
+            if (allowCloudDraft) editor.putString("draft_consent", draftBinding(profile, target, timeout))
             if (cloud.key.isEmpty()) editor.remove("key$i")
             else if (replacement.isNotEmpty()) {
                 val cipher = Cipher.getInstance(TRANSFORMATION)

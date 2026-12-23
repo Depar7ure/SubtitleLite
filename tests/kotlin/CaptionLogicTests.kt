@@ -183,12 +183,18 @@ private fun historyCoreTests() {
     }
     test("共享样本 Kotlin 解码与 Rust 发出字段一致") {
         val vectors = wireVectors()
-        expect(11, vectors.size, "shared fixture rows")
+        expect(15, vectors.size, "shared fixture rows")
         for (vector in vectors) {
             val decoded = CaptionProtocol.decode(vector.wire)
             check(decoded != null, "decode ${vector.name}")
             when (vector.kind) {
-                "P" -> expect(NativeEvent.Partial(vector.payload), decoded, vector.name)
+                "P" -> {
+                    if (vector.payload.startsWith("u=")) {
+                        val f = vector.payload.split('\t', limit = 3)
+                        expect(NativeEvent.Partial(f[2], f[0].removePrefix("u=").toLong(),
+                            f[1].removePrefix("r=").toLong()), decoded, vector.name)
+                    } else expect(NativeEvent.Partial(vector.payload), decoded, vector.name)
+                }
                 "E" -> expect(NativeEvent.EngineError(vector.payload), decoded, vector.name)
                 "O" -> expect(NativeEvent.Overflow(3, 1, 3), decoded, vector.name)
                 "F", "R", "T", "S" -> {
@@ -196,7 +202,11 @@ private fun historyCoreTests() {
                     val seq = parts[0].toLong()
                     val rest = parts[1]
                     val expected = when (vector.kind) {
-                        "F" -> NativeEvent.Final(seq, rest)
+                        "F" -> if (rest.startsWith("u=")) {
+                            val marker = rest.split('\t', limit = 3)
+                            NativeEvent.Final(seq, marker[2], marker[0].removePrefix("u=").toLong(),
+                                marker[1].removePrefix("r=").toLong())
+                        } else NativeEvent.Final(seq, rest)
                         "R" -> NativeEvent.Refine(seq, rest)
                         "T" -> NativeEvent.Preview(seq, rest)
                         else -> NativeEvent.Status(seq, rest)
@@ -210,6 +220,16 @@ private fun historyCoreTests() {
                 "C" -> {
                     val parts = vector.payload.split('\t', limit = 3)
                     expect(NativeEvent.CloudRequest(parts[0].toLong(), parts[1].toInt(), parts[2]), decoded, vector.name)
+                }
+                "V" -> {
+                    val f = vector.payload.split('\t', limit = 7)
+                    expect(NativeEvent.Draft(f[0].toLong(), f[1].toLong(), f[2].toLong(),
+                        f[3].toLong(), f[4].toInt(), f[5].toInt(), f[6]), decoded, vector.name)
+                }
+                "Q" -> {
+                    val f = vector.payload.split('\t', limit = 7)
+                    expect(NativeEvent.DraftCloudRequest(f[0].toLong(), f[1].toLong(), f[2].toLong(),
+                        f[3].toInt(), f[4].toInt(), f[5].toInt(), f[6]), decoded, vector.name)
                 }
             }
         }
@@ -331,9 +351,113 @@ private fun capacityAndLifecycleTests() {
     }
 }
 
+private fun draftStreamingTests() {
+    test("T5 预译授权路由：旧云端授权不发送临时原文，关闭翻译不路由，云端预译需独立同意") {
+        expect(DraftRoute.NONE, DraftRouting.route(2, false, false), "legacy cloud consent")
+        expect(DraftRoute.CLOUD, DraftRouting.route(2, false, true), "separate cloud draft consent")
+        expect(DraftRoute.LOCAL, DraftRouting.route(2, true, false), "local model preferred")
+        expect(DraftRoute.NONE, DraftRouting.route(0, true, true), "translation off")
+        expect(DraftRoute.NONE, DraftRouting.route(1, false, true), "local missing")
+        check(!DraftRouting.mayTransmitDraft(DraftRoute.NONE, true, true), "none never sends")
+        check(!DraftRouting.mayTransmitDraft(DraftRoute.LOCAL, true, true), "local route never cloud sends")
+        check(!DraftRouting.mayTransmitDraft(DraftRoute.CLOUD, true, false), "revoked consent blocks")
+        check(DraftRouting.mayTransmitDraft(DraftRoute.CLOUD, true, true), "current bound consent allows")
+    }
+    test("M1 临时原文首帧可译：V 原位累计更新，F 接管，D 后草稿不复活") {
+        val timeline = CaptionTimeline(true)
+        expect(CaptionEffect.PartialAccepted(16),
+            timeline.wire("P\tu=4\tr=1\tThe central bank", 100), "tagged partial")
+        val before = timeline.history.read()
+        expect(0, before.view.entries.size, "draft creates no history")
+        expect(0L, before.live.finalCount, "draft does not count as final")
+        expect("The central bank", before.live.liveDraft?.source, "draft is bound to current original")
+        val first = timeline.wire("V\t4\t1\t1\t17\t0\t16\t央行", 1450)
+        expect(CaptionEffect.DraftApplied(4, 1), first, "first valid draft")
+        expect("央行", timeline.history.snapshot().liveDraft?.translation, "draft translation in live snapshot")
+        expect(null, timeline.history.snapshot().finalEntry, "no fake F")
+        expect(before.view.version, timeline.history.view().version, "V does not change history version")
+        expect(0, timeline.history.view().entries.size, "V does not enter 200-entry history")
+        expect(CaptionEffect.DraftApplied(4, 2),
+            timeline.wire("V\t4\t2\t1\t18\t0\t16\t央行继续", 1500), "same source, new span/request revises translation")
+        expect("央行继续", timeline.history.snapshot().liveDraft?.translation, "V updates same draft cumulatively")
+
+        val f = timeline.wire("F\t7\tu=4\tr=1\tThe central bank", 1900)
+        expect(CaptionEffect.FinalAccepted(7), f, "same utterance enters history only at F")
+        val owned = timeline.history.snapshot()
+        expect(7L, owned.finalEntry?.seq, "final seq")
+        expect(4L, owned.finalEntry?.utteranceId, "F retains utterance id")
+        expect(TranslationState.TRANSLATING, owned.finalEntry?.translationState, "existing draft moved to final preview slot")
+        expect(owned.liveDraft?.translation, owned.finalEntry?.translation, "same preview text, not cleared then loaded")
+        expect(CaptionEffect.DraftApplied(4, 3), timeline.wire("V\t4\t3\t1\t19\t0\t16\t央行已降息", 2100), "post-F draft updates same final")
+        expect("央行已降息", timeline.history.snapshot().finalEntry?.translation, "in-place amplified preview")
+        expect(CaptionEffect.DoneApplied(7, "offline"), timeline.wire("D\t7\toffline\t央行已降息", 2500), "terminal D")
+        expect(null, timeline.history.snapshot().liveDraft, "D ends draft")
+        expect(TranslationState.COMPLETE, timeline.history.snapshot().finalEntry?.translationState, "final complete")
+        expect(CaptionEffect.Ignored, timeline.wire("V\t4\t4\t1\t20\t0\t23\t迟到草稿", 2600), "late V cannot revive")
+        expect(1, timeline.history.view().entries.size, "still only one formal entry")
+    }
+    test("M1 同段版本、UTF-8 范围与 R/D 失配均使迟到 V 失效，首时钟记录不回退") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("P\tu=8\tr=3\t我们继续观察 inflation！", 100)
+        val sourceBytes = "我们继续观察 inflation！".toByteArray(Charsets.UTF_8).size
+        expect(CaptionEffect.Ignored, timeline.wire("V\t8\t1\t2\t5\t0\t$sourceBytes\t旧版本", 200), "old revision rejected")
+        expect(CaptionEffect.Ignored, timeline.wire("V\t8\t1\t3\t6\t0\t${sourceBytes + 1}\t越界", 200), "out-of-range bytes rejected")
+        expect(CaptionEffect.DraftApplied(8, 1),
+            timeline.wire("V\t8\t1\t3\t7\t0\t$sourceBytes\t我们继续观察通胀", 500), "valid range accepted")
+        expect(CaptionEffect.Ignored, timeline.wire("V\t8\t1\t3\t7\t0\t$sourceBytes\t我们继续观察通胀", 600), "identical SSE snapshot is not repeated")
+        timeline.wire("R\t9\tCHANGED", 700) // no formal entry: ignored
+        timeline.wire("F\t9\tu=8\tr=3\t我们继续观察 inflation！", 700)
+        expect("我们继续观察通胀", timeline.history.snapshot().finalEntry?.translation, "preview transferred")
+        timeline.wire("R\t9\t我们继续观察 Inflation。", 800)
+        expect(null, timeline.history.snapshot().liveDraft, "R mismatches draft and drops it")
+        expect(null, timeline.history.snapshot().finalEntry?.translation, "refined source cannot borrow old translation")
+        expect(CaptionEffect.Ignored, timeline.wire("V\t8\t2\t3\t9\t0\t$sourceBytes\t迟到译文", 900), "old V after R ignored")
+        timeline.wire("D\t9\tcloud\t最终译文", 1000)
+        timeline.wire("V\t8\t3\t3\t10\t0\t$sourceBytes\tD 后迟到", 1100)
+        expect("最终译文", timeline.history.snapshot().finalEntry?.translation, "D wins")
+        expect(null, timeline.history.snapshot().liveDraft, "no draft after D")
+    }
+    test("M1 关闭翻译不接收 V；直接 F 与停止清理草稿，无正文泄露到错误来源") {
+        val off = CaptionTimeline(false)
+        off.wire("P\tu=1\tr=1\tHello there", 1)
+        expect(CaptionEffect.Ignored, off.wire("V\t1\t1\t1\t2\t0\t11\t你好", 2), "off rejects V")
+        expect(null, off.history.snapshot().liveDraft?.translation, "no translation when off")
+        val direct = CaptionTimeline(true)
+        direct.wire("F\t1\tu=3\tr=1\tHello there", 1)
+        val waiting = direct.history.snapshot().finalEntry
+        expect(TranslationState.WAITING, waiting?.translationState, "direct F starts waiting")
+        direct.wire("V\t3\t1\t1\t4\t0\t11\t你好", 2)
+        expect("你好", direct.history.snapshot().finalEntry?.translation, "direct F accepts valid draft")
+        direct.wire("E\tstopped", 3)
+        expect(null, direct.history.snapshot().liveDraft, "E clears draft")
+        expect(TranslationState.UNAVAILABLE, direct.history.view().entries.single().translationState, "pending preview becomes unavailable")
+        expect(null, direct.history.snapshot().finalEntry?.translation, "unfinished draft not kept as final")
+    }
+    test("M1.1 首词译文先显示；识别继续追加词时保留旧前缀并原位替换整句译文") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("P\tu=12\tr=1\tThe", 100)
+        expect(CaptionEffect.DraftApplied(12, 1),
+            timeline.wire("V\t12\t1\t1\t40\t0\t3\t这", 140), "first word visible immediately")
+        expect("这", timeline.history.snapshot().liveDraft?.translation, "single-word draft")
+        expect(CaptionEffect.PartialAccepted(16),
+            timeline.wire("P\tu=12\tr=2\tThe central bank", 200), "more words recognized")
+        expect("这", timeline.history.snapshot().liveDraft?.translation,
+            "growing prefix keeps previous translation while next result is pending")
+        // SSE 同一请求的后续累计包也可原位覆盖，不能被当成重复请求丢弃。
+        expect(CaptionEffect.Ignored,
+            timeline.wire("V\t12\t1\t1\t40\t0\t3\t这", 210), "identical SSE snapshot ignored")
+        expect(CaptionEffect.DraftApplied(12, 2),
+            timeline.wire("V\t12\t2\t2\t41\t0\t12\t央行", 230), "new whole-prefix request replaces old word")
+        expect("央行", timeline.history.snapshot().liveDraft?.translation, "sentence translation replaces, not appends")
+        expect(CaptionEffect.Ignored, timeline.wire("V\t12\t1\t1\t40\t0\t3\t旧请求迟到", 240), "older request span rejected")
+        expect("央行", timeline.history.snapshot().liveDraft?.translation, "stale callback cannot roll back")
+    }
+}
+
 fun main() {
     formattingTests()
     historyCoreTests()
     capacityAndLifecycleTests()
+    draftStreamingTests()
     finishTests("caption-logic")
 }
