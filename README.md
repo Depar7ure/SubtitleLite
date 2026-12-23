@@ -36,9 +36,9 @@ python .\_Scripts\Get-FinalModel.py    # 可选 SenseVoice 精修 ZIP
 
 ## 已验证的范围
 
-在 OPPO PKC110（Android 17 / API 37）上用公开中英语音测试样本做了受控端到端冒烟：本地 PLaMo 给出英文译文，跨应用浮层同时显示原文与译文，可选 SenseVoice 对定稿做了二次精修，手动停止后 MediaProjection 会话释放，TXT 日志导出成功。0.1.0rc1 与此前测试版使用同一功能代码，仅统一公开发布版本标签并重新构建。
+在 OPPO PKC110（Android 17 / API 37）上用公开中英语音测试样本做了受控端到端冒烟：本地 PLaMo 给出英文译文，跨应用浮层同时显示原文与译文，可选 SenseVoice 对定稿做了二次精修，手动停止后 MediaProjection 会话释放，TXT 日志导出成功。
 
-这不是完整性能验收：**尚未完成 30 分钟、100+ 标注样本的“词到首次屏幕显示”延迟测试，不能宣称达到 1500 ms p100**；云端接口尚未用真实密钥和服务实网验证；未逐一验证哔哩哔哩、其他本地播放器、DRM/主动禁止捕获内容和全部 OEM 权限策略。完整说明见 [docs/TESTING.md](docs/TESTING.md)。
+这不是完整性能验收：**尚未完成 30 分钟、100+ 标注样本的“词到首次屏幕显示”延迟测试，不能宣称达到 1500 ms p100**；云端接口尚未用真实密钥和服务实网验证；未逐一验证哔哩哔哩、其他本地播放器、DRM/主动禁止捕获内容和全部 OEM 权限策略。已验证版本 `v0.1.0rc1` 的标签保留了当时的完整测试说明、测试夹具与发布记录。
 
 ## 权限与隐私
 
@@ -69,9 +69,9 @@ pwsh -File .\_Scripts\Build-Test.ps1 -Sdk '<Android SDK>' -Jdk '<JDK 21>' -Ndk '
 - `app/src/main/` — AndroidManifest、资源和 Kotlin 源码
 - `native/` — JNI/FFI 胶合层
 - `rust/src/` — Rust 采音、流式识别、可选精修、翻译调度
-- `tests/` — JVM/Android 侧配置测试、Rust 单测与公开样本冒烟辅助代码
-- `_Scripts/` — 固定版本依赖获取、构建、调试测试脚本
+- `_Scripts/` — 固定版本依赖获取与构建脚本
 - `LICENSES/` — 第三方软件许可与声明文本；模型具体许可见上述模型文档
-- [docs/TESTING.md](docs/TESTING.md) — 安装、真机验证步骤、证据和已知限制
 
-**许可证**：项目自有代码按 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE) 发布，这是常被简称为 MIT-NC 的“非 Claude / No Claude”许可，**不是 Non-Commercial 非商业限制**。除许可定义的 Anthropic/Claude 相关 Excluded Party 外，允许按 MIT 条款使用、复制、修改、合并、发布、分发、再许可及销售；下游须保留第 1 条 notice 并将第 2 条 NO CLAUDE EXCLUSION 继续传递。第 2 条是许可范围的排除与权利保留，不是 OSI/FSF 认可的开源许可。第三方库、模型保留各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。许可原文来源：[the-shop/mitnc](https://github.com/the-shop/mitnc)。
+**归档状态**：初步版本已验证。临时验证脚本、测试夹具、Rust 编译中间目录和本地工具链缓存已清理；完整测试与发布说明作为 `v0.1.0rc1` 标签及 GitHub Release 的归档保留，不再属于当前 `main` 的构建输入。
+
+**许可证**：项目自有代码按 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE) 发布，这是常被简称为 MIT-NC 的“非 Claude / No Claude”许可，除许可定义的 Anthropic/Claude 相关 Excluded Party 外，允许按 MIT 条款使用、复制、修改、合并、发布、分发、再许可及销售；下游须保留第 1 条 notice 并将第 2 条 NO CLAUDE EXCLUSION 继续传递。第 2 条是许可范围的排除与权利保留，不是 OSI/FSF 认可的开源许可。第三方库、模型保留各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。许可原文来源：[the-shop/mitnc](https://github.com/the-shop/mitnc)。
