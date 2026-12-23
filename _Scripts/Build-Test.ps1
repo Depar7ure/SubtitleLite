@@ -2,31 +2,45 @@
 param(
     [string]$Sdk = $env:ANDROID_HOME,
     [string]$Jdk = $env:JAVA_HOME,
+    [string]$DepsRoot = $env:SUBTITLELITE_DEPS_ROOT,
     [string]$Ndk = $env:ANDROID_NDK_HOME,
     [string]$RustAndroidSysroot,
     [string]$KotlinLibDir,
     [string]$SherpaRoot,
     [string]$LlamaSource,
-    [string]$VersionName = '0.1.0rc1',
-    [int]$VersionCode = 6,
+    [string]$LlamaBuildDir,
+    [string]$VersionName = '0.1.0rc2',
+    [int]$VersionCode = 7,
     [string]$Rustc = 'rustc',
     [string]$ReleaseKeyStore = (Join-Path $HOME 'my-release-key.jks'),
     [string]$ReleaseKeyAlias = 'my-alias',
     [string]$ReleaseKeyStoreType = 'PKCS12',
     [string]$ReleaseKeyCredentialFile = (Join-Path $env:LOCALAPPDATA 'SubtitleLite\signing\release-keystore.credential'),
+    # 调试行为（可调试标记、BuildConfig.DEBUG、原生诊断/WAV 宏）与签名密钥选择相互独立。
+    [switch]$DebugBuild,
     [switch]$DebugSigning
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if (-not $DepsRoot) {
+    $workspace = Split-Path (Split-Path (Split-Path $root -Parent) -Parent) -Parent
+    $candidate = Join-Path $workspace 'ToolChain\AndroidRc2'
+    if (Test-Path -LiteralPath $candidate -PathType Container) { $DepsRoot = $candidate }
+}
 if (-not $Sdk) { $Sdk = Join-Path $env:ProgramFiles 'Android\Sdk' }
 if (-not $Jdk) { $Jdk = Join-Path $env:ProgramFiles 'Java\jdk-21.0.11' }
-if (-not $Ndk) { $Ndk = Join-Path $root 'work\toolchain\android-ndk-r30' }
+if (-not $Ndk) { $Ndk = if ($DepsRoot) { Join-Path $DepsRoot 'android-ndk-r30' } else { Join-Path $root 'work\toolchain\android-ndk-r30' } }
 if (-not $KotlinLibDir) { $KotlinLibDir = Join-Path $env:ProgramFiles 'Android\gradle\gradle-9.6.1\lib' }
-if (-not $SherpaRoot) { $SherpaRoot = Join-Path $root 'work\sherpa' }
-if (-not $LlamaSource) { $LlamaSource = Join-Path $root 'work\llama.cpp' }
+if (-not $SherpaRoot) { $SherpaRoot = if ($DepsRoot) { Join-Path $DepsRoot 'sherpa' } else { Join-Path $root 'work\sherpa' } }
+if (-not $LlamaSource) { $LlamaSource = if ($DepsRoot) { Join-Path $DepsRoot 'llama.cpp' } else { Join-Path $root 'work\llama.cpp' } }
+if (-not $LlamaBuildDir) { $LlamaBuildDir = if ($DepsRoot) { Join-Path $DepsRoot 'mt-make' } else { Join-Path $root 'work\mt-make' } }
 if (-not $RustAndroidSysroot) {
-    $local = Join-Path $root 'work\toolchain\rust-std-1.99.1-aarch64-linux-android\rust-std-aarch64-linux-android'
+    $local = if ($DepsRoot) {
+        Join-Path $DepsRoot 'rust-std-1.99.1-aarch64-linux-android\rust-std-aarch64-linux-android'
+    } else {
+        Join-Path $root 'work\toolchain\rust-std-1.99.1-aarch64-linux-android\rust-std-aarch64-linux-android'
+    }
     if (Test-Path -LiteralPath $local -PathType Container) { $RustAndroidSysroot = $local }
 }
 
@@ -99,12 +113,13 @@ Run-Checked $Rustc $rustArgs
 
 $native = Join-Path $stage 'libsubtitle_core.so'
 $cpp = Join-Path (Split-Path $clang -Parent) 'clang++.exe'
-$mt = Join-Path $work 'mt-make'
+$mt = $LlamaBuildDir
 $localObj = Join-Path $stage 'plamo_bridge.o'
 Run-Checked $cpp @('--target=aarch64-linux-android29', '-std=c++17', '-fPIC', '-O2', '-fvisibility=hidden',
     '-Wno-deprecated-declarations', '-I', (Join-Path $LlamaSource 'include'), '-I', (Join-Path $LlamaSource 'ggml/include'),
     '-c', (Join-Path $root 'native/plamo_bridge.cpp'), '-o', $localObj)
-Run-Checked $clang @('--target=aarch64-linux-android29', '-DSUBTITLE_DEBUG=1', '-std=c11',
+$debugMacro = if ($DebugBuild) { '-DSUBTITLE_DEBUG=1' } else { '-DSUBTITLE_DEBUG=0' }
+Run-Checked $clang @('--target=aarch64-linux-android29', $debugMacro, '-std=c11',
     '-O2', '-shared', '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror',
     '-Wl,--exclude-libs,ALL', '-Wl,--no-undefined', '-Wl,--gc-sections',
     '-Wl,-z,max-page-size=16384', '-Wl,--strip-all',
@@ -153,14 +168,19 @@ foreach ($name in @('Sherpa-ONNX-LICENSE.txt', 'ONNX-Runtime-1.28.2-LICENSE.txt'
     Copy-Item -LiteralPath (Join-Path $SherpaRoot "notices\$name") -Destination $notices
 }
 Run-Checked $aapt @('compile', '--dir', (Join-Path $app 'res'), '-o', $resources)
-Run-Checked $aapt @('link', '-I', $jar, '--manifest', (Join-Path $app 'AndroidManifest.xml'),
+$linkArgs = @('link', '-I', $jar, '--manifest', (Join-Path $app 'AndroidManifest.xml'),
     '--min-sdk-version', '29', '--target-sdk-version', '37', '--version-code', "$VersionCode",
-    '--version-name', $VersionName, '--debug-mode', '--java', (Join-Path $stage 'generated'),
-    '-o', $rawApk, $resources)
+    '--version-name', $VersionName, '--java', (Join-Path $stage 'generated'), '-o', $rawApk)
+if ($DebugBuild) { $linkArgs += '--debug-mode' }
+$linkArgs += $resources
+Run-Checked $aapt $linkArgs
 $buildConfig = Join-Path $generated 'BuildConfig.java'
+$debugLiteral = if ($DebugBuild) { 'true' } else { 'false' }
+$versionLiteral = $VersionName.Replace('\', '\\').Replace('"', '\"')
 Set-Content -LiteralPath $buildConfig -Encoding ascii -Value @(
     'package com.harness.subtitlelite;',
-    'public final class BuildConfig { public static final boolean DEBUG = true; }'
+    ('public final class BuildConfig { public static final boolean DEBUG = ' + $debugLiteral +
+        '; public static final String VERSION_NAME = "' + $versionLiteral + '"; }')
 )
 $javaFiles = @(Get-ChildItem -LiteralPath $generated -Filter '*.java' -Recurse -File |
     ForEach-Object FullName)

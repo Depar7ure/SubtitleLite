@@ -1,5 +1,6 @@
+use crate::event_queue::EventQueue;
+pub(crate) use crate::event_queue::MAX_EVENT_BYTES;
 use crate::postprocess::{Config, Lane, PostWorker};
-use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +11,6 @@ use std::thread::{self, JoinHandle};
 const SAMPLE_RATE: i32 = 16_000;
 const VAD_TAIL_SAMPLES: usize = 7_680;
 const AUDIO_CAPACITY: usize = 24;
-const EVENT_CAPACITY: usize = 16;
-pub const MAX_EVENT_BYTES: usize = 8192;
 type Opaque = *const c_void;
 
 unsafe extern "C" {
@@ -221,23 +220,11 @@ impl Drop for StreamingAsr {
     }
 }
 
-pub(crate) type Results = Mutex<VecDeque<String>>;
+pub(crate) type Results = Mutex<EventQueue>;
 
 pub(crate) fn emit(results: &Results, kind: &str, text: &str) {
     if let Ok(mut entries) = results.lock() {
-        if matches!(kind, "P" | "F") {
-            entries.retain(|value| !value.starts_with("P\t"));
-        } else if kind == "T" {
-            entries.retain(|value| !value.starts_with("T\t"));
-        }
-        if entries.len() == EVENT_CAPACITY {
-            entries.pop_front();
-        }
-        let mut end = text.len().min(MAX_EVENT_BYTES - 2);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        entries.push_back(format!("{kind}\t{}", &text[..end]));
+        entries.emit(kind, text);
     }
 }
 

@@ -1,0 +1,12 @@
+# name<TAB>kind<TAB>payload (\\t, \\n, \\\\ escaped)<TAB>wire (real tabs)
+partial	P	I	P	I
+refined_unicode	R	1\t今天用 ai。Hello 世界！I love it	R	1	今天用 ai。Hello 世界！I love it
+preview_tabs	T	1\t预览\t下一列	T	1	预览	下一列
+done_cache	D	1\tcache\t你好	D	1	cache	你好
+done_body_tabs	D	2\tcloud\tHe said:\thello	D	2	cloud	He said:	hello
+done_fallback	D	3\tfallback\t我们用 wifi 和 nasa。	D	3	fallback	我们用 wifi 和 nasa。
+done_backslash	D	4\toffline\tA\\B	D	4	offline	A\B
+status_missing	S	1\tmissing	S	1	missing
+cloud_request	C	1\t1\tHello	C	1	1	Hello
+engine_error	E	overloaded	E	overloaded
+overflow	O	3\t1\t3	O	3	1	3

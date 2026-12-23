@@ -39,8 +39,6 @@ class CaptureService : Service() {
     internal data class Recognition(
         val phase: RecognitionPhase = RecognitionPhase.IDLE,
         val detail: String = "",
-        val partial: String = "",
-        val finalized: String = "",
         val firstPartialMs: Long? = null
     )
 
@@ -54,10 +52,12 @@ class CaptureService : Service() {
         @Volatile var rate = 0
         // 采集线程只发布不可变快照；字幕不经 Intent、日志或持久化存储。
         @Volatile var recognition = initialRecognition(withRecognition)
-        @Volatile var translation = ""
         @Volatile var translationStatus = ""
         @Volatile var seq = 0L
+        @Volatile var previewSeen = false
         @Volatile var transport: CloudTransport? = null
+        val timeline = CaptionTimeline(translationEnabled = false)
+        val history: CaptionHistory get() = timeline.history
         var config = TranslationConfig(0,0)
         var hasLocal = false
         var refine = false
@@ -95,7 +95,7 @@ class CaptureService : Service() {
         val saving: Boolean,
         val exportDetail: String,
         val recognition: Recognition,
-        val translation: String,
+        val captions: CaptionLiveSnapshot,
         val translationStatus: String
     )
 
@@ -115,7 +115,12 @@ class CaptureService : Service() {
         private const val WAV_HEADER_BYTES = 44
         private const val MAX_ASR_EVENTS_PER_CHUNK = 8
         private const val ASR_STATS_INTERVAL_MS = 5000L
-        private const val MAX_CAPTION_UNITS = 2000
+        private val EMPTY_CAPTIONS = CaptionLiveSnapshot(
+            sessionId = 0L, partial = "", partialRevision = 0L, finalEntry = null,
+            finalCount = 0L, historyVersion = 0L, size = 0, oldestSeq = null, newestSeq = null,
+            evictedCount = 0, lastEvictedSeq = null, overflowDropped = 0L,
+            overflowFirstSeq = null, overflowLastSeq = null, engineStopped = false, closed = true
+        )
 
         // 生命周期和全局状态由主线程维护；采集线程只发布当前 Session 的易变字段。
         private var active: CaptureService? = null
@@ -146,7 +151,7 @@ class CaptureService : Service() {
                 saving = exportBusy,
                 exportDetail = exportDetail,
                 recognition = job?.recognition ?: inactiveRecognition,
-                translation = job?.translation.orEmpty(),
+                captions = job?.history?.snapshot() ?: EMPTY_CAPTIONS,
                 translationStatus = job?.translationStatus.orEmpty()
             )
         }
@@ -227,7 +232,9 @@ class CaptureService : Service() {
             if (active !== this@CaptureService || job.stopRequested || !job.withRecognition) return
             val r = job.recognition
             if (r.phase == RecognitionPhase.READY) {
-                overlay?.render(r.partial, r.finalized, job.translation)
+                overlay?.render()
+            } else if (r.phase == RecognitionPhase.FALLBACK) {
+                overlay?.onRecognitionStopped()
             }
             main.postDelayed(this, 50L)
         }
@@ -325,7 +332,7 @@ class CaptureService : Service() {
             Thread({ capture(next, config) }, "SubtitleLite-capture").start()
             session = next
             if (next.withRecognition) {
-                overlay = SubtitleOverlay(this)
+                overlay = SubtitleOverlay(this, next.history)
                 main.post(drawCaptions)
             }
             main.postDelayed(verifyNotification, NOTIFICATION_CHECK_MS)
@@ -386,6 +393,8 @@ class CaptureService : Service() {
         } else {
             // 非阻塞读取允许采集线程在读操作之间安全地关闭 AudioRecord。
             job.stopRequested = true
+            job.history.close()
+            job.response.set(null)
             job.transport?.cancel()
             setStatus(Phase.STOPPING, "正在停止采集")
         }
@@ -395,11 +404,12 @@ class CaptureService : Service() {
         if (active !== this) return
         closeOverlay()
         main.removeCallbacks(verifyNotification)
+        session?.history?.close()
         session?.let { lastPeak = it.peak }
         inactiveRecognition = session?.recognition?.let { state ->
             when (state.phase) {
                 RecognitionPhase.CAPTURE_ONLY, RecognitionPhase.FALLBACK ->
-                    state.copy(partial = "", finalized = "")
+                    state.copy(firstPartialMs = null)
                 else -> Recognition(RecognitionPhase.STOPPED, "本次识别已结束。", firstPartialMs = state.firstPartialMs)
             }
         } ?: Recognition()
@@ -450,6 +460,7 @@ class CaptureService : Service() {
             val modelDirectory = validatedModelDirectory(job)
             if (modelDirectory != null && !job.stopRequested) {
                 job.config = TranslationSettings.load(this)
+                job.timeline.setTranslationEnabled(job.config.mode != 0)
                 job.hasLocal = job.config.mode != 0 && ExtraModels.verified(this,false)
                 job.refine = !job.stopRequested && ExtraModels.enabled(this) && ExtraModels.verified(this,true)
                 job.translationStatus = when {
@@ -623,7 +634,7 @@ class CaptureService : Service() {
         }
         repeat(MAX_ASR_EVENTS_PER_CHUNK) {
             if (job.stopRequested) return
-            val event = try {
+            val line = try {
                 NativeCapture.pollAsr(handle) ?: return
             } catch (failure: LinkageError) {
                 fallbackRecognition(job, "poll_unavailable", "端侧识别组件不可用。")
@@ -633,77 +644,85 @@ class CaptureService : Service() {
                 return
             }
             if (job.stopRequested) return
-            if (event.length < 2 || event[1] != '\t') return@repeat
-            val kind = event[0]
-            if (kind == 'E') {
-                // 不把 JNI 载荷传到日志或 UI，即使当前实现只返回固定错误文本。
-                fallbackRecognition(job, "engine_runtime_failed", "端侧识别发生错误。")
-                return
-            }
-            val split = if (kind == 'P') 1 else event.indexOf('\t',2)
-            if (split < 1) return@repeat
-            val seq = if (kind == 'P') 0L else event.substring(2,split).toLongOrNull() ?: return@repeat
-            if (kind != 'P' && kind != 'F' && seq != job.seq) return@repeat
-            if (kind == 'C') {
-                val payload = event.substring(split + 1).split('\t',limit=2)
-                val target = payload.firstOrNull()?.toIntOrNull()
-                if (payload.size == 2 && target != null && target in 1..2 && job.config.mode == 2) {
-                    runCloud(job,seq,target,payload[1])
+            val event = CaptionProtocol.decode(line) ?: return@repeat
+            val now = SystemClock.elapsedRealtime()
+            val elapsedMs = now - stats.recordingStartedAt
+            when (val effect = job.timeline.apply(event, now)) {
+                is CaptionEffect.PartialAccepted -> {
+                    val current = job.recognition
+                    stats.partialCount++
+                    stats.lastEventMs = elapsedMs
+                    if (current.firstPartialMs == null) DebugLog.event("asr.first_partial", "capture_elapsed_ms=$elapsedMs")
+                    job.recognition = current.copy(firstPartialMs = current.firstPartialMs ?: elapsedMs)
                 }
-                return@repeat
-            }
-            if (kind == 'S') {
-                val code = event.substring(split + 1)
-                job.translationStatus = when (code) {
-                    "loading" -> "正在加载端侧翻译模型…"
-                    "translating" -> "正在本地翻译…"
-                    "cloud" -> "云端翻译"
-                    "offline" -> "端侧翻译"
-                    "fallback" -> "云端不可用 · 已改用端侧翻译"
-                    "cache" -> "本次会话缓存"
-                    "missing" -> "未安装翻译模型 · 仅显示原文"
-                    else -> "翻译暂不可用 · 保留原文"
+                is CaptionEffect.FinalAccepted -> {
+                    stats.finalCount++
+                    stats.lastEventMs = elapsedMs
+                    job.seq = effect.seq
+                    job.lastFinalAt = now
+                    job.previewSeen = false
+                    job.transport?.cancel()
+                    job.transport = null
+                    job.response.set(null)
+                    job.translationStatus = if (job.config.mode != 0) "等待译文…" else ""
+                    if (stats.finalCount == 1L) DebugLog.event("asr.first_final", "capture_elapsed_ms=$elapsedMs")
                 }
-                if (code == "unavailable") job.translation = ""
-                DebugLog.event("mt.state", "id=$seq code=${if(code in setOf("cloud","offline","fallback","cache","missing","loading","translating")) code else "unavailable"}")
-                return@repeat
-            }
-            if (kind !in "PFRT") return@repeat
-            // 显示最新临时/定稿各一条，避免无限增长，也不拆开尾部 UTF-16 代理项。
-            var end = minOf(event.length, split + 1 + MAX_CAPTION_UNITS)
-            if (end < event.length && Character.isHighSurrogate(event[end - 1])) end--
-            val text = event.substring(split + 1, end)
-            if (text.isBlank()) return@repeat
-            if (kind == 'T') {
-                if (job.translation.isBlank()) DebugLog.event("mt.first", "id=$seq after_final_ms=${SystemClock.elapsedRealtime()-job.lastFinalAt}")
-                job.translation = text
-                return@repeat
-            }
-            if (kind == 'R') {
-                job.recognition = job.recognition.copy(finalized = text)
-                DebugLog.event("asr.refined", "id=$seq")
-                return@repeat
-            }
-            val current = job.recognition
-            val elapsedMs = SystemClock.elapsedRealtime() - stats.recordingStartedAt
-            stats.lastEventMs = elapsedMs
-            if (kind == 'P') {
-                stats.partialCount++
-                if (current.firstPartialMs == null) DebugLog.event("asr.first_partial", "capture_elapsed_ms=$elapsedMs")
-                job.recognition = current.copy(partial = text, firstPartialMs = current.firstPartialMs ?: elapsedMs)
-            } else {
-                stats.finalCount++
-                job.seq = seq
-                job.lastFinalAt = SystemClock.elapsedRealtime()
-                job.transport?.cancel()
-                job.transport = null
-                job.response.set(null)
-                job.translation = ""
-                if (job.config.mode != 0) job.translationStatus = "等待译文…"
-                if (stats.finalCount == 1L) DebugLog.event("asr.first_final", "capture_elapsed_ms=$elapsedMs")
-                job.recognition = current.copy(partial = "", finalized = text)
+                is CaptionEffect.RefineApplied -> DebugLog.event("asr.refined", "id=${effect.seq}")
+                is CaptionEffect.PreviewApplied -> {
+                    if (!job.previewSeen) {
+                        job.previewSeen = true
+                        DebugLog.event("mt.first", "id=${effect.seq} after_final_ms=${now - job.lastFinalAt}")
+                    }
+                }
+                is CaptionEffect.StatusApplied -> if (effect.seq == job.seq) {
+                    val code = effect.code
+                    job.translationStatus = when (code) {
+                        "loading" -> "正在加载端侧翻译模型…"
+                        "translating" -> "正在本地翻译…"
+                        "cloud" -> "云端翻译"
+                        "offline" -> "端侧翻译"
+                        "fallback" -> "云端不可用 · 已改用端侧翻译"
+                        "cache" -> "本次会话缓存"
+                        "missing" -> "未安装翻译模型 · 仅显示原文"
+                        "off" -> "仅显示原文"
+                        else -> "翻译暂不可用 · 保留原文"
+                    }
+                    val logCode = if (code in setOf("cloud", "offline", "fallback", "cache", "missing",
+                            "loading", "translating", "off")) code else "unavailable"
+                    DebugLog.event("mt.state", "id=${effect.seq} code=$logCode")
+                }
+                is CaptionEffect.DoneApplied -> if (effect.seq == job.seq) {
+                    job.translationStatus = when (effect.provider) {
+                        "cache" -> "本次会话缓存"
+                        "cloud" -> "云端翻译"
+                        "offline" -> "端侧翻译"
+                        "fallback" -> "云端不可用 · 已改用端侧翻译"
+                        else -> "翻译完成"
+                    }
+                    DebugLog.event("mt.done", "id=${effect.seq} provider=${providerLogName(effect.provider)}")
+                }
+                is CaptionEffect.CloudRequested -> {
+                    if (effect.seq == job.seq && effect.target in 1..2 && job.config.mode == 2) {
+                        runCloud(job, effect.seq, effect.target, effect.source)
+                    }
+                }
+                is CaptionEffect.EngineStopped -> {
+                    // 不把 JNI 载荷传到日志或 UI，即使当前实现只返回固定错误文本。
+                    fallbackRecognition(job, "engine_runtime_failed", "端侧识别发生错误。")
+                    return
+                }
+                is CaptionEffect.OverflowReported -> DebugLog.warn(
+                    "caption.overflow",
+                    "dropped=${effect.dropped} first=${effect.firstSeq ?: "none"} last=${effect.lastSeq ?: "none"}"
+                )
+                CaptionEffect.Ignored -> Unit
             }
         }
+    }
+
+    private fun providerLogName(provider: String): String = when (provider) {
+        "cache", "cloud", "offline", "fallback" -> provider
+        else -> "other"
     }
 
     private fun runCloud(job:Session, id:Long, target:Int, source:String) {
@@ -726,10 +745,13 @@ class CaptureService : Service() {
 
     private fun fallbackRecognition(job: Session, reason: String, detail: String) {
         DebugLog.warn("asr.fallback", "reason=$reason")
+        job.history.onEngineStopped(SystemClock.elapsedRealtime())
+        job.transport?.cancel()
+        job.transport = null
+        job.response.set(null)
         job.recognition = job.recognition.copy(
             phase = RecognitionPhase.FALLBACK,
-            detail = detail,
-            partial = ""
+            detail = detail
         )
     }
 

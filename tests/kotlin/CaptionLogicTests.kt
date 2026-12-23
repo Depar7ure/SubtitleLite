@@ -1,0 +1,339 @@
+package com.harness.subtitlelite
+
+private fun formatterSamples(): List<Pair<String, String>> = listOf(
+    "HELLO, i AM HERE. ARE YOU? yes!" to "Hello, I am here. Are you? Yes!",
+    "“i’M READY,” i SAID. i'LL GO." to "“I’m ready,” I said. I'll go.",
+    "TEST 2.5 IS LIVE. we USE WIFI AND NASA" to "Test 2.5 is live. We use wifi and nasa",
+    "今天用 AI。hello 世界！i LOVE it" to "今天用 ai。Hello 世界！I love it",
+    "I" to "I",
+    "INSIDE i" to "Inside I",
+    "INSIDE IS QUIET" to "Inside is quiet"
+)
+
+private fun formattingTests() {
+    test("A1 表驱动原文样本与幂等性") {
+        for ((input, expected) in formatterSamples()) {
+            expect(expected, CaptionFormatter.format(input), "format($input)")
+            expect(expected, CaptionFormatter.format(expected), "idempotent($expected)")
+        }
+    }
+    test("A1 标点、换行、括号和数字小数边界") {
+        expect("One. Two\nThree. I'm ready", CaptionFormatter.format("ONE. two\nTHREE. i'm ready"), "newline sentence")
+        expect("(Hello) I’m here", CaptionFormatter.format("(hello) i’m HERE"), "brackets")
+        expect("1.5 is ok", CaptionFormatter.format("1.5 IS ok"), "decimal stays one sentence")
+        expect("Version 2.5! Then ok", CaptionFormatter.format("VERSION 2.5! THEN OK"), "terminal vs decimal")
+        expect("Hello, world", CaptionFormatter.format("HELLO, WORLD"), "comma does not recapitalize")
+        expect("I'm ready. I—ok", CaptionFormatter.format("i'm READY. i—OK"), "punctuation glyph preserved")
+        expect("今天 ai 可用。Next", CaptionFormatter.format("今天 AI 可用。NEXT"), "Chinese begins sentence")
+        expect("We know I’ve done it. I’ll go", CaptionFormatter.format("we know i’VE DONE IT. i’LL GO"), "curly contractions")
+        expect("Ios inside wifi", CaptionFormatter.format("iOS inside WIFI"), "iOS only word start is sentence-cased")
+        expect("Inside wifi. Is it?", CaptionFormatter.format("INSIDE WIFI. IS IT?"), "no proper-noun guesses")
+    }
+    test("A1 首帧即格式化，翻译正文和输入不改") {
+        val timeline = CaptionTimeline(true)
+        expect(CaptionEffect.PartialAccepted(1), timeline.wire("P\tI", 100L), "first partial")
+        expect("I", timeline.history.snapshot().partial, "first frame")
+        timeline.wire("P\tINSIDE i", 110L)
+        expect("Inside I", timeline.history.snapshot().partial, "recased whole partial")
+        timeline.wire("F\t1\tINSIDE IS QUIET", 120L)
+        val entry = timeline.history.view().entries.single()
+        expect("Inside is quiet", entry.original, "final formatted")
+        expect("", timeline.history.snapshot().partial, "final clears temporary")
+        timeline.wire("T\t1\ti'M NASA and WIFI", 130L)
+        expect("i'M NASA and WIFI", timeline.history.snapshot().finalEntry?.translation, "preview untouched")
+        timeline.wire("D\t1\tcache\ti'M NASA and WIFI", 140L)
+        expect("i'M NASA and WIFI", timeline.history.snapshot().finalEntry?.translation, "translation untouched")
+        val refined = CaptionTimeline(false)
+        refined.wire("F\t1\tHELLO, i AM HERE.", 10)
+        refined.wire("R\t1\t“i’M READY,” i SAID.", 20)
+        val e = refined.history.view().entries.single()
+        expect("“I’m ready,” I said.", e.original, "R shared display formatting")
+        expect(TranslationState.ORIGINAL_ONLY, e.translationState, "R still works with translation off")
+    }
+}
+
+private fun historyCoreTests() {
+    test("A2 两句同文、精修、预览与 D 终态、迟到 T1") {
+        val timeline = CaptionTimeline(true)
+        expect(CaptionEffect.FinalAccepted(1), timeline.wire("F\t1\tHELLO, i AM HERE.", 10), "F1")
+        expect(CaptionEffect.RefineApplied(1, true),
+            timeline.wire("R\t1\tHELLO, i AM HERE. ARE YOU? YES!", 11), "R1")
+        timeline.wire("T\t1\t云端半句", 12)
+        expect(TranslationState.TRANSLATING, timeline.history.snapshot().finalEntry?.translationState, "preview not done")
+        val versionBeforePreview = timeline.history.view().version
+        timeline.wire("T\t1\t云端半句还在生成", 13)
+        expect(versionBeforePreview, timeline.history.view().version, "streaming preview does not rebuild list version")
+        expect(TranslationState.TRANSLATING, timeline.history.snapshot().finalEntry?.translationState, "T stays preview")
+        expect(CaptionEffect.DoneApplied(1, "cloud"),
+            timeline.wire("D\t1\tcloud\t第一句最终\t译文包含制表符", 14), "D1")
+        expect(CaptionEffect.FinalAccepted(2), timeline.wire("F\t2\tHELLO, i AM HERE. ARE YOU? YES!", 15), "F2 same text")
+        timeline.wire("T\t2\t第二句半句", 16)
+        expect(CaptionEffect.DoneApplied(2, "offline"),
+            timeline.wire("D\t2\toffline\t第二句最终", 17), "D2")
+        val version = timeline.history.view().version
+        val beforeLate = timeline.history.read()
+        expect(CaptionEffect.Ignored, timeline.wire("T\t1\t迟到的预览", 18), "late T1 dropped")
+        expect(version, timeline.history.view().version, "late T does not publish list")
+        expect(beforeLate, timeline.history.read(), "late T does not mutate snapshots")
+        expect(CaptionEffect.Ignored, timeline.wire("R\t1\tSHOULD NOT APPLY", 19), "R after confirmed final rejected")
+        val view = timeline.history.view()
+        expect(2, view.entries.size, "exactly two segments")
+        expect("Hello, I am here. Are you? Yes!", view.entries[0].original, "refined first original")
+        expect("第一句最终\t译文包含制表符", view.entries[0].translation, "first final full text with tab")
+        expect(TranslationState.COMPLETE, view.entries[0].translationState, "first complete")
+        expect("Hello, I am here. Are you? Yes!", view.entries[1].original, "same text different seq retained")
+        expect("第二句最终", view.entries[1].translation, "second independent final")
+        expect(2L, timeline.history.snapshot().finalEntry?.seq, "live stays at second")
+        expect("", timeline.history.snapshot().partial, "live has no temporary")
+        expect(2, timeline.history.view().newestSeq, "list newest seq remains 2")
+    }
+    test("A2 F 去重、R 清失配译文、旧段可收结果但不覆盖实时") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tFIRST.", 10)
+        timeline.wire("P\tNEW LIVE", 11)
+        timeline.wire("F\t1\tSTALE DUPLICATE", 12)
+        expect("New live", timeline.history.snapshot().partial, "duplicate or older F does not clear live partial")
+        expect(1, timeline.history.view().entries.size, "duplicate F does not append")
+        timeline.wire("T\t1\t旧译文预览", 13)
+        timeline.wire("R\t1\tFIRST, REFINED.", 14)
+        val first = timeline.history.view().entries.single()
+        expect("First, refined.", first.original, "R updates original in place")
+        expect(null, first.translation, "R clears mismatched old translation")
+        expect(TranslationState.WAITING, first.translationState, "R waits for fresh translation")
+        timeline.wire("F\t2\tSECOND.", 15)
+        expect(TranslationState.CANCELLED, timeline.history.view().entries[0].translationState, "new F cancels old pending")
+        timeline.wire("T\t1\t迟到旧预览", 16)
+        expect(TranslationState.CANCELLED, timeline.history.view().entries[0].translationState, "late T cannot revive cancelled")
+        expect(CaptionEffect.DoneApplied(1, "fallback"), timeline.wire("D\t1\tfallback\t旧段最终译文", 17), "old existing accepts final")
+        val entries = timeline.history.view().entries
+        expect("旧段最终译文", entries[0].translation, "old translation paired by seq")
+        expect("Second.", timeline.history.snapshot().finalEntry?.original, "old D does not overwrite live sentence")
+        expect(null, timeline.history.snapshot().finalEntry?.translation, "live second still has no borrowed translation")
+        expect(2L, timeline.history.snapshot().finalEntry?.seq, "live stays second")
+        timeline.wire("D\t99\tcloud\t无对应段", 18)
+        expect(2, timeline.history.view().entries.size, "D without segment never creates history")
+    }
+    test("A3 关闭翻译、缺模型、失败终态与无正文成功状态") {
+        val off = CaptionTimeline(false)
+        off.wire("F\t1\tHELLO.", 1)
+        off.wire("T\t1\t不应进入", 2)
+        off.wire("D\t1\tcloud\t不应进入", 3)
+        off.wire("S\t1\tmissing", 4)
+        val originalOnly = off.history.view().entries.single()
+        expect(TranslationState.ORIGINAL_ONLY, originalOnly.translationState, "translation off")
+        expect(null, originalOnly.translation, "no translation when off")
+        off.wire("R\t1\tHELLO, REFINED.", 5)
+        expect("Hello, refined.", off.history.view().entries.single().original, "R still works when off")
+
+        val missing = CaptionTimeline(true)
+        missing.wire("F\t1\tHELLO.", 1)
+        missing.wire("S\t1\tmissing", 2)
+        expect(TranslationState.MISSING, missing.history.snapshot().finalEntry?.translationState, "missing terminal")
+        missing.wire("T\t1\t不应作为译文", 3)
+        expect(null, missing.history.snapshot().finalEntry?.translation, "missing keeps original only")
+        expect(TranslationState.MISSING, missing.history.snapshot().finalEntry?.translationState, "missing does not loop")
+
+        val legacyStatus = CaptionTimeline(true)
+        legacyStatus.wire("F\t1\tHELLO.", 1)
+        legacyStatus.wire("S\t1\toffline", 2)
+        expect(TranslationState.WAITING, legacyStatus.history.snapshot().finalEntry?.translationState, "source status alone is not final text")
+        expect(null, legacyStatus.history.snapshot().finalEntry?.translation, "never guess body from status")
+        legacyStatus.wire("D\t1\tcloud\t", 3)
+        expect(TranslationState.WAITING, legacyStatus.history.snapshot().finalEntry?.translationState, "blank D cannot complete")
+        legacyStatus.wire("D\t1\tcloud\t完整译文", 4)
+        expect("完整译文", legacyStatus.history.snapshot().finalEntry?.translation, "D text completes")
+    }
+    test("A3 云端残片转本地被清除，最终只用本地译文") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tHELLO.", 1)
+        timeline.wire("T\t1\t云端半截", 2)
+        expect("云端半截", timeline.history.snapshot().finalEntry?.translation, "cloud preview")
+        timeline.wire("S\t1\ttranslating", 3)
+        expect(null, timeline.history.snapshot().finalEntry?.translation, "fallback clears cloud fragment")
+        expect(TranslationState.TRANSLATING, timeline.history.snapshot().finalEntry?.translationState, "still in progress")
+        timeline.wire("T\t1\t本地半截", 4)
+        timeline.wire("D\t1\tfallback\t本地最终全文", 5)
+        val entry = timeline.history.view().entries.single()
+        expect("本地最终全文", entry.translation, "fallback final only")
+        expect(TranslationState.COMPLETE, entry.translationState, "fallback complete")
+        expect(1, timeline.history.view().entries.size, "D never appends")
+    }
+    test("A3 缓存命中、新句取消旧请求的状态与溢出元数据") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tOLD.", 1)
+        timeline.wire("T\t1\t旧预览", 2)
+        timeline.wire("F\t2\tNEW.", 3)
+        expect(TranslationState.CANCELLED, timeline.history.view().entries[0].translationState, "old pending marked unfinished")
+        expect(null, timeline.history.view().entries[0].translation, "old preview cleared")
+        timeline.wire("T\t2\t缓存预览", 4)
+        expect(CaptionEffect.DoneApplied(2, "cache"), timeline.wire("D\t2\tcache\t缓存最终", 5), "cache D")
+        expect("缓存最终", timeline.history.snapshot().finalEntry?.translation, "cache final stored")
+        val before = timeline.history.read()
+        val effects = listOf(
+            timeline.wire("O\t3\t1\t3", 6),
+            timeline.wire("S\t2\toffline", 7),
+            timeline.wire("T\t2\t已完成后的旧预览", 8)
+        )
+        check(effects.first() is CaptionEffect.OverflowReported, "overflow decoded")
+        expect(before.view.version, timeline.history.view().version, "overflow/duplicate preview do not rebuild rows")
+        expect(3L, timeline.history.snapshot().overflowDropped, "dropped count observable")
+        expect(1L, timeline.history.snapshot().overflowFirstSeq, "first gap")
+        expect(3L, timeline.history.snapshot().overflowLastSeq, "last gap")
+        expect("缓存最终", timeline.history.snapshot().finalEntry?.translation, "late preview cannot overwrite final")
+    }
+    test("共享样本 Kotlin 解码与 Rust 发出字段一致") {
+        val vectors = wireVectors()
+        expect(11, vectors.size, "shared fixture rows")
+        for (vector in vectors) {
+            val decoded = CaptionProtocol.decode(vector.wire)
+            check(decoded != null, "decode ${vector.name}")
+            when (vector.kind) {
+                "P" -> expect(NativeEvent.Partial(vector.payload), decoded, vector.name)
+                "E" -> expect(NativeEvent.EngineError(vector.payload), decoded, vector.name)
+                "O" -> expect(NativeEvent.Overflow(3, 1, 3), decoded, vector.name)
+                "F", "R", "T", "S" -> {
+                    val parts = vector.payload.split('\t', limit = 2)
+                    val seq = parts[0].toLong()
+                    val rest = parts[1]
+                    val expected = when (vector.kind) {
+                        "F" -> NativeEvent.Final(seq, rest)
+                        "R" -> NativeEvent.Refine(seq, rest)
+                        "T" -> NativeEvent.Preview(seq, rest)
+                        else -> NativeEvent.Status(seq, rest)
+                    }
+                    expect(expected, decoded, vector.name)
+                }
+                "D" -> {
+                    val parts = vector.payload.split('\t', limit = 3)
+                    expect(NativeEvent.Done(parts[0].toLong(), parts[1], parts[2]), decoded, vector.name)
+                }
+                "C" -> {
+                    val parts = vector.payload.split('\t', limit = 3)
+                    expect(NativeEvent.CloudRequest(parts[0].toLong(), parts[1].toInt(), parts[2]), decoded, vector.name)
+                }
+            }
+        }
+        expect("D\t2\tcloud\tHe said:\thello", fixtureWire("done_body_tabs"), "tabs retained")
+        expect(null, CaptionProtocol.decode("D\t1\tcache"), "missing final text is malformed")
+        expect(null, CaptionProtocol.decode("Z\t1\ttext"), "unknown kind")
+    }
+}
+
+private fun capacityAndLifecycleTests() {
+    test("A7 第 201 段淘汰最旧、序号与计数正确、旧段不复活") {
+        val timeline = CaptionTimeline(true)
+        for (seq in 1..201) {
+            expect(CaptionEffect.FinalAccepted(seq.toLong()), timeline.wire("F\t$seq\tSENTENCE $seq.", seq.toLong()), "F$seq")
+            if (seq % 3 == 0) timeline.wire("R\t$seq\tREFINED SENTENCE $seq.", seq + 1000L)
+            if (seq % 2 == 0) timeline.wire("D\t$seq\tcloud\t翻译 $seq", seq + 2000L)
+        }
+        val view = timeline.history.view()
+        expect(200, view.entries.size, "capacity")
+        expect(2L, view.oldestSeq, "oldest after eviction")
+        expect(201L, view.newestSeq, "newest")
+        expect(1, view.evictedCount, "evicted count")
+        expect(1L, view.lastEvictedSeq, "last evicted")
+        expect("Sentence 2.", view.entries.first().original, "second retained")
+        val version = view.version
+        timeline.wire("R\t1\tRESURRECT", 9000)
+        timeline.wire("T\t1\tRESURRECT", 9001)
+        timeline.wire("D\t1\tcloud\tRESURRECT", 9002)
+        expect(version, timeline.history.view().version, "evicted old events cannot resurrect")
+        expect(200, timeline.history.view().entries.size, "still bounded")
+        expect(null, timeline.history.snapshot().overflowFirstSeq, "normal eviction is not native overflow")
+    }
+    test("A7 原文、译文、临时文本各限 2000 UTF-16 单元且不拆代理对") {
+        val ascii = "A".repeat(2500)
+        expect(2000, CaptionText.clamp(ascii).length, "ASCII clamp")
+        val emoji = "x" + "😀".repeat(1200)
+        val clamped = CaptionText.clamp(emoji)
+        expect(1999, clamped.length, "surrogate boundary backs off to 1999")
+        check(!Character.isHighSurrogate(clamped.last()), "must not end with lone high surrogate")
+        check(clamped.all { it <= '\uFFFF' } && clamped.isNotEmpty(), "non-empty")
+        expect(clamped, CaptionText.clamp(clamped), "repeat clamp stable")
+        val timeline = CaptionTimeline(true)
+        timeline.wire("P\t$emoji", 1)
+        expect(1999, timeline.history.snapshot().partial.length, "partial clamp")
+        timeline.wire("F\t1\t${"b".repeat(2500)}", 2)
+        expect(2000, timeline.history.snapshot().finalEntry?.original?.length, "final original clamp")
+        timeline.wire("D\t1\tcloud\t${"译".repeat(2500)}", 3)
+        expect(2000, timeline.history.snapshot().finalEntry?.translation?.length, "translation clamp")
+        expect(2000, timeline.history.view().entries.single().original.length, "history original clamp")
+    }
+    test("A7 同会话关闭重开仍有历史，新会话从空开始") {
+        val sessionOne = CaptionTimeline(true)
+        sessionOne.wire("F\t1\tFIRST.", 10)
+        sessionOne.wire("D\t1\tcloud\t第一句", 20)
+        val reader = OverlayReader(sessionOne.history)
+        reader.observe(30)
+        reader.onHidden()
+        reader.onShown()
+        val reopened = reader.observe(40)
+        expect(1, reopened.size, "same session history survives hide/show")
+        expect("First.", reopened.displayedEntry?.original, "same session text survives")
+        val sessionTwo = CaptionTimeline(true)
+        sessionTwo.wire("P\tNEW", 50)
+        expect(null, sessionTwo.history.snapshot().finalEntry, "new session starts empty")
+        expect(0, sessionTwo.history.view().entries.size, "new session no old rows")
+        check(sessionOne.history.sessionId != sessionTwo.history.sessionId, "session identity differs")
+    }
+    test("A8 停止清空、关闭后拒绝迟到事件；E 结束等待且保留已有原文") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tFIRST.", 10)
+        timeline.wire("D\t1\tcloud\t第一句", 11)
+        timeline.wire("F\t2\tSECOND.", 12)
+        timeline.wire("T\t2\t半截预览", 13)
+        timeline.wire("P\t临时", 14)
+        val finished = timeline.wire("E\toverloaded", 15)
+        check(finished is CaptionEffect.EngineStopped, "E decoded")
+        expect(TranslationState.UNAVAILABLE, timeline.history.snapshot().finalEntry?.translationState, "E ends pending wait")
+        expect(null, timeline.history.snapshot().finalEntry?.translation, "E clears incomplete preview")
+        expect("", timeline.history.snapshot().partial, "E clears live temporary")
+        expect("Second.", timeline.history.view().entries.last().original, "E keeps original")
+        expect("第一句", timeline.history.view().entries.first().translation, "E keeps already completed translation")
+        expect(CaptionEffect.Ignored, timeline.wire("D\t2\tcloud\t迟到成功", 16), "events after E ignored")
+        val afterE = timeline.history.read()
+        timeline.history.close()
+        expect(true, timeline.history.snapshot().closed, "close flag")
+        expect(true, timeline.history.snapshot().engineStopped.not(), "close resets engine flag with cleared data")
+        expect("", timeline.history.snapshot().partial, "close clears partial")
+        expect(null, timeline.history.snapshot().finalEntry, "close clears final")
+        expect(0, timeline.history.view().entries.size, "close clears list")
+        expect(CaptionEffect.Ignored, timeline.wire("F\t3\tLATE.", 17), "closed rejects F")
+        timeline.wire("P\tLATE", 18)
+        timeline.wire("D\t3\tcloud\tLATE", 19)
+        expect("", timeline.history.snapshot().partial, "closed rejects P")
+        expect(0, timeline.history.view().entries.size, "closed rejects D")
+        expect(true, afterE.live.engineStopped, "E snapshot retained for in-app original")
+        val reader = OverlayReader(timeline.history)
+        expect(false, reader.observe(20).mainVisible, "closed reader has no overlay")
+    }
+    test("A1/A3 纯逻辑不访问网络、偏好或持久化（仅只读数据接口）") {
+        // 结构约束：阅读状态只依赖历史快照；这里验证翻页、放大与返回不会改历史或新增段落。
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tFIRST.", 1)
+        timeline.wire("D\t1\tcloud\t第一句", 2)
+        val before = timeline.history.read()
+        val reader = OverlayReader(timeline.history)
+        reader.observe(3)
+        reader.tapAdvance()
+        reader.swipeOlder()
+        reader.setExpanded(true)
+        reader.tapAdvance()
+        reader.anchorAt(1)
+        reader.swipeNewer()
+        reader.setExpanded(false)
+        reader.returnLive()
+        reader.observe(4)
+        expect(before.live.finalCount, timeline.history.snapshot().finalCount, "reread never appends")
+        expect(before.view.version, timeline.history.view().version, "reread never mutates history")
+        expect(before.view.entries.single().translation, timeline.history.view().entries.single().translation, "reread reuses cached translation")
+    }
+}
+
+fun main() {
+    formattingTests()
+    historyCoreTests()
+    capacityAndLifecycleTests()
+    finishTests("caption-logic")
+}

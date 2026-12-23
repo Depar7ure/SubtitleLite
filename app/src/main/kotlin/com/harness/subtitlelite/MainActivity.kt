@@ -83,6 +83,7 @@ class MainActivity : Activity() {
     private lateinit var finalCaption: TextView
     private lateinit var translationCaption: TextView
     private lateinit var translationStatus: TextView
+    private lateinit var captionHealth: TextView
     private lateinit var translationSummary: TextView
     private lateinit var translationSettings: Button
     private lateinit var overlaySwitch: Switch
@@ -154,7 +155,7 @@ class MainActivity : Activity() {
         addText(header, "SubtitleLite", 23, 0, ink, true).apply {
             setPadding(dp(10), 0, 0, 0)
         }
-        addText(header, "0.1.0rc1", 12, 0).layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+        addText(header, BuildConfig.VERSION_NAME, 12, 0).layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
 
         val preview = section(panel, 18)
         val heading = row(preview)
@@ -169,6 +170,7 @@ class MainActivity : Activity() {
         translationCaption = caption(preview, 18, accent)
         status = addText(preview, "", 14, 10)
         translationStatus = addText(preview, "", 13, 4, accent)
+        captionHealth = addText(preview, "", 13, 4, warning)
         guidance = addText(panel, "", 14, 10, warning).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -192,6 +194,7 @@ class MainActivity : Activity() {
             startActivity(Intent(this, TranslationSettingsActivity::class.java))
         }
         addText(options, "只看原文可关闭翻译。云端翻译只发送定稿文字，不上传音频。", 13, 4)
+        addText(options, "悬浮条可长按拖动，点按或横滑回看；放大后显示本次识别会话的译文列表，最多保留 200 段，停止即清空。", 13, 4)
         divider(options)
         val display = row(options, 8)
         overlaySwitch = Switch(this).apply {
@@ -295,8 +298,9 @@ class MainActivity : Activity() {
         overlaySwitch.isChecked = floating
         val position = arrayOf("顶部", "居中", "底部")[style.position]
         val contents = if (style.showTranslation) "原文和可用译文" else "仅原文"
+        val movement = if (style.moveMode == OverlaySettings.BUTTON) "悬浮按钮" else "长按字幕条"
         overlayStatus.text = when {
-            floating -> "$position · ${style.fontSp} sp · 不透明度 ${style.opacity}% · $contents"
+            floating -> "$position · ${style.fontSp} sp · 不透明度 ${style.opacity}% · $contents · $movement"
             style.enabled -> "悬浮窗未授权，当前仅在应用内显示。"
             else -> "仅在应用内显示。打开后可在其他应用上方看字幕。"
         }
@@ -384,7 +388,7 @@ class MainActivity : Activity() {
     private fun promptOverlay(startAfter: Boolean) {
         val allowed = OverlaySettings.allowed(this)
         val dialog = AlertDialog.Builder(this).setTitle("在其他应用上方显示字幕？")
-            .setMessage("悬浮字幕不会接收触摸，也不会控制播放器。" +
+            .setMessage("悬浮字幕可拖动、点按或滑动回看，放大后可滚动译文列表。仅字幕条和圆键区域接收触摸，触区外仍交给下层播放器；字幕历史只在本次识别会话内保留。" +
                 if (allowed) "可随时从首页关闭。" else "请在系统设置中为 SubtitleLite 允许「显示在其他应用上层」，然后返回。")
             .setPositiveButton(if (allowed) "开启悬浮字幕" else "去授权") { _, _ ->
                 if (OverlaySettings.allowed(this)) {
@@ -656,6 +660,21 @@ class MainActivity : Activity() {
             if (index == saved.position) position.check(choice.id)
         }
         addView(body, position, 2)
+        addText(body, "移动方式", 14, 10, ink, true)
+        val movement = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf("长按字幕条" to OverlaySettings.DIRECT, "悬浮按钮" to OverlaySettings.BUTTON).forEach { (name, mode) ->
+            val choice = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = name
+                setTextColor(ink)
+                minHeight = dp(48)
+                buttonTintList = ColorStateList.valueOf(accent)
+            }
+            movement.addView(choice, RadioGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            if (mode == saved.moveMode) movement.check(choice.id)
+        }
+        addView(body, movement, 2)
+        addText(body, "长按字幕条：长按成立后即可拖动。悬浮按钮：首次固定，点移动键可在移动与固定间切换；两种方式都有独立放大键。", 13, 2)
         val translated = Switch(this).apply {
             text = "同时显示可用译文"
             setTextColor(ink)
@@ -667,8 +686,10 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("悬浮字幕样式").setView(ScrollView(this).apply { addView(body) })
             .setNegativeButton("取消", null).setPositiveButton("保存") { _, _ ->
                 val selected = position.indexOfChild(position.findViewById<View>(position.checkedRadioButtonId))
+                val selectedMove = movement.indexOfChild(movement.findViewById<View>(movement.checkedRadioButtonId))
+                    .coerceIn(OverlaySettings.DIRECT, OverlaySettings.BUTTON)
                 saved.copy(fontSp = font.progress, position = selected, opacity = opacity.progress,
-                    showTranslation = translated.isChecked).saveStyle(this)
+                    showTranslation = translated.isChecked, moveMode = selectedMove).saveStyle(this)
                 refreshOptions()
             }.show()
     }
@@ -679,6 +700,8 @@ class MainActivity : Activity() {
         val recognition = state.recognition
         val captureOnly = recognition.phase == CaptureService.RecognitionPhase.CAPTURE_ONLY ||
             recognition.phase == CaptureService.RecognitionPhase.FALLBACK
+        val captions = state.captions
+        val displayed = captions.finalEntry
         updateText(stateLabel, when {
             requestPending -> "等待授权"
             state.busy && !state.canStop -> "正在停止"
@@ -688,7 +711,7 @@ class MainActivity : Activity() {
             !modelPresent -> "待导入模型"
             else -> "待机"
         })
-        val empty = recognition.partial.isBlank() && recognition.finalized.isBlank()
+        val empty = captions.partial.isBlank() && displayed == null
         placeholder.visibility = if (empty) View.VISIBLE else View.GONE
         updateText(placeholder, when {
             requestPending -> "请在系统提示中确认授权。"
@@ -699,9 +722,14 @@ class MainActivity : Activity() {
             !modelPresent -> "导入中英识别模型后，就能开始看字幕。"
             else -> "点击开始字幕，再切换到播放器。"
         })
-        updateCaption(partialCaption, "实时", recognition.partial)
-        updateCaption(finalCaption, if (recognition.partial.isEmpty()) "原文" else "上句", recognition.finalized)
-        updateCaption(translationCaption, "译文", if (recognition.finalized.isBlank()) "" else state.translation)
+        updateCaption(partialCaption, "实时", captions.partial)
+        updateCaption(finalCaption, if (captions.partial.isEmpty()) "原文" else "上句", displayed?.original.orEmpty())
+        val presentation = CaptionPresentation.translation(displayed, true)
+        updateCaption(
+            translationCaption,
+            if (presentation.preview) "译文预览" else "译文",
+            presentation.text.orEmpty()
+        )
         updateOptional(status, when {
             requestPending -> ""
             state.recording && captureOnly -> if (empty) state.detail else recognition.detail
@@ -712,6 +740,9 @@ class MainActivity : Activity() {
             else -> "需要配套的识别模型 ZIP，约 200 MB。"
         })
         updateOptional(translationStatus, if (state.busy && !captureOnly) state.translationStatus else "")
+        updateOptional(captionHealth, if (captions.overflowDropped > 0) {
+            "识别事件积压：缺失 ${captions.overflowDropped} 个事件（序号 ${captions.overflowFirstSeq ?: "未知"}–${captions.overflowLastSeq ?: "未知"}），部分字幕可能缺失。"
+        } else "")
         updateOptional(guidance, localMessage)
         val canStart = !state.busy && !requestPending && !modelPickerPending
         val canConfigure = canStart && !importing

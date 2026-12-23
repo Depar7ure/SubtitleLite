@@ -13,7 +13,9 @@ internal object NativeCapture {
         local: Boolean, refine: Boolean): Boolean
     @JvmStatic external fun cloudResult(handle: Long, seq: Long, utf8: ByteArray, done: Boolean)
     @JvmStatic external fun push(handle: Long, samples: ShortArray, count: Int): Int
-    // P/E 是临时原文和引擎错误；F/R/T/S/C 带句号序列，分别为定稿/精修/译文/状态/网络请求。
+    // 线协议：P 临时原文；E 引擎错误；F/R/T/S/C 带 seq，分别为定稿/精修/流式预览/状态/云端请求。
+    // D\tseq\tprovider\t正文 是成功终态（正文允许制表符）；O\tcount\tfirstSeq\tlastSeq 是溢出元数据。
+    // 原生生产端与这里的事件约定必须成组升级；所有正文都只在内存中交给字幕历史，不写入日志。
     @JvmStatic external fun pollAsr(handle: Long): String?
     @JvmStatic external fun snapshotWav(handle: Long): ByteArray?
     @JvmStatic external fun destroy(handle: Long)

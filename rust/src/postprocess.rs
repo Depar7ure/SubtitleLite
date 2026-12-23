@@ -192,8 +192,8 @@ impl Lane {
                 continue;
             };
             if let Some(cached) = hit {
-                self.event(id, "T", &cached);
-                self.event(id, "S", "cache");
+                // 缓存命中直接给出完整终态，不经过可被后续事件合并掉的流式 T。
+                self.event(id, "D", &format!("cache\t{cached}"));
                 continue;
             }
             let mut result = None;
@@ -227,8 +227,8 @@ impl Lane {
             }
             if let Some(text) = result {
                 manager.complete(id, &text);
-                self.event(id, "T", &text);
-                self.event(id, "S", provider);
+                // 端侧、云端与回退成功统一在这里发出带来源的最终全文；队列会撤掉同号未消费 T。
+                self.event(id, "D", &format!("{provider}\t{text}"));
             } else {
                 self.event(
                     id,
