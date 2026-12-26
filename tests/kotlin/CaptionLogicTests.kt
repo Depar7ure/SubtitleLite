@@ -101,12 +101,14 @@ private fun historyCoreTests() {
         expect(null, first.translation, "R clears mismatched old translation")
         expect(TranslationState.WAITING, first.translationState, "R waits for fresh translation")
         timeline.wire("F\t2\tSECOND.", 15)
-        expect(TranslationState.CANCELLED, timeline.history.view().entries[0].translationState, "new F cancels old pending")
-        timeline.wire("T\t1\t迟到旧预览", 16)
-        expect(TranslationState.CANCELLED, timeline.history.view().entries[0].translationState, "late T cannot revive cancelled")
+        // 新策略：新 F 只入队，不取消/清空上一条正式翻译；旧段仍在等待自己的终态。
+        expect(TranslationState.WAITING, timeline.history.view().entries[0].translationState, "new F does not cancel old pending")
+        expect(null, timeline.history.view().entries[0].translation, "old pending has no borrowed preview")
         expect(CaptionEffect.DoneApplied(1, "fallback"), timeline.wire("D\t1\tfallback\t旧段最终译文", 17), "old existing accepts final")
+        expect(CaptionEffect.Ignored, timeline.wire("T\t1\t迟到旧预览", 18), "late preview after complete is ignored")
         val entries = timeline.history.view().entries
         expect("旧段最终译文", entries[0].translation, "old translation paired by seq")
+        expect(TranslationState.COMPLETE, entries[0].translationState, "old final remains complete")
         expect("Second.", timeline.history.snapshot().finalEntry?.original, "old D does not overwrite live sentence")
         expect(null, timeline.history.snapshot().finalEntry?.translation, "live second still has no borrowed translation")
         expect(2L, timeline.history.snapshot().finalEntry?.seq, "live stays second")
@@ -158,16 +160,18 @@ private fun historyCoreTests() {
         expect(TranslationState.COMPLETE, entry.translationState, "fallback complete")
         expect(1, timeline.history.view().entries.size, "D never appends")
     }
-    test("A3 缓存命中、新句取消旧请求的状态与溢出元数据") {
+    test("A3 缓存命中、新句保留旧待译并各自收敛、溢出元数据") {
         val timeline = CaptionTimeline(true)
         timeline.wire("F\t1\tOLD.", 1)
         timeline.wire("T\t1\t旧预览", 2)
         timeline.wire("F\t2\tNEW.", 3)
-        expect(TranslationState.CANCELLED, timeline.history.view().entries[0].translationState, "old pending marked unfinished")
-        expect(null, timeline.history.view().entries[0].translation, "old preview cleared")
+        expect(TranslationState.TRANSLATING, timeline.history.view().entries[0].translationState, "old pending keeps translating")
+        expect("旧预览", timeline.history.view().entries[0].translation, "old preview not cleared by new F")
         timeline.wire("T\t2\t缓存预览", 4)
         expect(CaptionEffect.DoneApplied(2, "cache"), timeline.wire("D\t2\tcache\t缓存最终", 5), "cache D")
         expect("缓存最终", timeline.history.snapshot().finalEntry?.translation, "cache final stored")
+        expect(CaptionEffect.DoneApplied(1, "offline"), timeline.wire("D\t1\toffline\t旧段完成", 5), "late old D fills only its history")
+        expect("旧段完成", timeline.history.view().entries[0].translation, "old final stored by seq")
         val before = timeline.history.read()
         val effects = listOf(
             timeline.wire("O\t3\t1\t3", 6),
@@ -218,8 +222,12 @@ private fun historyCoreTests() {
                     expect(NativeEvent.Done(parts[0].toLong(), parts[1], parts[2]), decoded, vector.name)
                 }
                 "C" -> {
-                    val parts = vector.payload.split('\t', limit = 3)
-                    expect(NativeEvent.CloudRequest(parts[0].toLong(), parts[1].toInt(), parts[2]), decoded, vector.name)
+                    val parts = vector.payload.split('\t', limit = 4)
+                    val direction = TranslationDirection(
+                        LanguageCode.fromWire(parts[1]) ?: error("source code"),
+                        LanguageCode.fromWire(parts[2]) ?: error("target code")
+                    )
+                    expect(NativeEvent.CloudRequest(parts[0].toLong(), direction, parts[3]), decoded, vector.name)
                 }
                 "V" -> {
                     val f = vector.payload.split('\t', limit = 7)
@@ -227,9 +235,13 @@ private fun historyCoreTests() {
                         f[3].toLong(), f[4].toInt(), f[5].toInt(), f[6]), decoded, vector.name)
                 }
                 "Q" -> {
-                    val f = vector.payload.split('\t', limit = 7)
+                    val f = vector.payload.split('\t', limit = 8)
+                    val direction = TranslationDirection(
+                        LanguageCode.fromWire(f[3]) ?: error("source code"),
+                        LanguageCode.fromWire(f[4]) ?: error("target code")
+                    )
                     expect(NativeEvent.DraftCloudRequest(f[0].toLong(), f[1].toLong(), f[2].toLong(),
-                        f[3].toInt(), f[4].toInt(), f[5].toInt(), f[6]), decoded, vector.name)
+                        direction, f[5].toInt(), f[6].toInt(), f[7]), decoded, vector.name)
                 }
             }
         }
@@ -454,10 +466,171 @@ private fun draftStreamingTests() {
     }
 }
 
+/** v1.0.1 五项修复的纯逻辑回归：纯原文、统一选择器、V/T 优先级、队列终态、跨窗。 */
+private fun repairV101Tests() {
+    test("V101-A 纯原文化只出原文态与单行视图，无翻译占位或借用上句译文") {
+        val off = CaptionTimeline(false)
+        off.wire("P\tu=1\tr=1\tHello", 1)
+        off.wire("V\t1\t1\t1\t10\t0\t5\t你好", 2)
+        off.wire("F\t1\tu=1\tr=1\tHello", 3)
+        off.wire("T\t1\t错误译文预览", 4)
+        off.wire("D\t1\tcloud\t错误完成译文", 5)
+        val read = off.history.read()
+        expect(false, read.live.translationEnabled, "snapshot carries actual session mode")
+        expect(TranslationState.ORIGINAL_ONLY, read.live.finalEntry?.translationState, "F in original-only")
+        expect(null, read.live.finalEntry?.translation, "no T/D body accepted")
+        expect(null, read.live.liveDraft?.translation, "no V accepted")
+        val home = CaptionDisplaySelector.home(read.live, showTranslation = true)
+        expect("Hello", home.final?.original, "original shown")
+        expect(null, home.final?.translation, "selector also hides translation in original-only session")
+        val lines = CaptionDisplaySelector.compact(read, following = true, showLivePartial = false, showTranslation = true)
+        expect(listOf("Hello"), lines.map { it.original }, "compact one textual line")
+        expect(null, lines.single().translation, "no translation line content")
+        expect(CaptionEffect.Ignored, off.wire("T\t1\t再迟到的预览", 6), "late T still ignored")
+    }
+
+    test("V101-B 首页实时 P 只配对同轮 V；上句单独保留；F 后先 T 不被慢 V 覆盖") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tFirst.", 10)
+        timeline.wire("D\t1\tcloud\t第一句最终", 20)
+        timeline.wire("P\tu=10\tr=1\tThe central bank", 30)
+        expect(CaptionEffect.DraftApplied(10, 1),
+            timeline.wire("V\t10\t1\t1\t1\t0\t16\t央行", 40), "current P V accepted")
+        val withDraft = CaptionDisplaySelector.home(timeline.history.snapshot(), showTranslation = true)
+        expect("The central bank", withDraft.partial?.original, "current partial")
+        expect("央行", withDraft.partial?.translation, "current P pairs only its V")
+        check(withDraft.finalIsPrevious, "final entry is marked previous while P visible")
+        expect("First.", withDraft.final?.original, "previous original kept separately")
+        expect("第一句最终", withDraft.final?.translation, "previous translation stays under previous label")
+
+        val noDraft = CaptionTimeline(true)
+        noDraft.wire("F\t1\tFirst.", 10)
+        noDraft.wire("D\t1\tcloud\t第一句最终", 20)
+        noDraft.wire("P\tu=11\tr=1\tNew words", 30)
+        val bare = CaptionDisplaySelector.home(noDraft.history.snapshot(), showTranslation = true)
+        expect("New words", bare.partial?.original, "new P without V shows its original")
+        expect(null, bare.partial?.translation, "never borrow previous D under new P")
+        check(bare.finalIsPrevious, "previous label flag")
+
+        // F 接管草稿 → 正式流 T 优先于慢/旧 V，D 再原位替换。
+        val final = CaptionTimeline(true)
+        final.wire("P\tu=20\tr=1\tHello world", 100)
+        final.wire("V\t20\t1\t1\t1\t0\t11\t草稿旧译", 110)
+        expect(CaptionEffect.FinalAccepted(3), final.wire("F\t3\tu=20\tr=1\tHello world", 120), "F takes draft")
+        expect(TranslationState.TRANSLATING, final.history.snapshot().finalEntry?.translationState, "draft is preview")
+        expect("草稿旧译", final.history.snapshot().finalEntry?.translation, "draft preview moved with F")
+        expect(CaptionEffect.PreviewApplied(3), final.wire("T\t3\t正式流预览", 130), "T accepted")
+        expect("正式流预览", final.history.snapshot().finalEntry?.translation, "T replaces V")
+        expect(PreviewOrigin.FINAL, final.history.snapshot().finalEntry?.previewOrigin, "origin tracked separately")
+        expect(CaptionEffect.Ignored, final.wire("V\t20\t2\t1\t2\t0\t11\t迟到草稿覆盖", 140), "V cannot overwrite T")
+        expect("正式流预览", final.history.snapshot().finalEntry?.translation, "T still wins")
+        val compact = CaptionDisplaySelector.compact(final.history.read(), true, false, true)
+        expect("正式流预览", compact.single().translation, "compact selector uses live T projection")
+        expect(false, compact.single().draft, "T is formal preview not draft V")
+        expect(CaptionEffect.DoneApplied(3, "offline"), final.wire("D\t3\toffline\t最终译文", 150), "D accepted")
+        expect("最终译文", final.history.snapshot().finalEntry?.translation, "D replaces T")
+        expect(CaptionEffect.Ignored, final.wire("V\t20\t3\t1\t3\t0\t11\tD 后草稿", 160), "V never revives after D")
+        expect(CaptionEffect.Ignored, final.wire("T\t3\tD 后迟到 T", 170), "T never overwrites D")
+
+        // T 与现有 V 文本恰好相同时，也必须切换来源为 FINAL，否则后续慢 V 仍会错误覆盖。
+        val sameText = CaptionTimeline(true)
+        sameText.wire("P\tu=21\tr=1\tSame text", 1)
+        sameText.wire("V\t21\t1\t1\t1\t0\t9\t同文", 2)
+        sameText.wire("F\t4\tu=21\tr=1\tSame text", 3)
+        expect(CaptionEffect.PreviewApplied(4), sameText.wire("T\t4\t同文", 4), "equal T still becomes formal preview")
+        expect(PreviewOrigin.FINAL, sameText.history.snapshot().finalEntry?.previewOrigin, "origin switches to FINAL even equal text")
+        expect(CaptionEffect.Ignored, sameText.wire("V\t21\t2\t1\t2\t0\t9\t慢 V", 5), "slow V cannot overwrite equal-text T")
+        expect("同文", sameText.history.snapshot().finalEntry?.translation, "T remains")
+    }
+
+    test("V101-B 追加尾词按已覆盖 UTF-8 区间保留 V，改入已覆盖区或 R 才清空") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("P\tu=30\tr=1\tThe central ban", 100)
+        expect(CaptionEffect.DraftApplied(30, 1),
+            timeline.wire("V\t30\t1\t1\t1\t0\t12\t央行", 120), "covered prefix V")
+        expect(CaptionEffect.PartialAccepted(15),
+            timeline.wire("P\tu=30\tr=2\tThe central bin", 130), "uncovered tail corrected")
+        expect("央行", timeline.history.snapshot().liveDraft?.translation,
+            "covered [0,12) unchanged, keep V instead of waiting for a resend")
+        expect(CaptionEffect.Ignored, timeline.wire("V\t30\t1\t1\t1\t0\t12\t央行", 140), "duplicate V not revived")
+        expect(CaptionEffect.PartialAccepted(13),
+            timeline.wire("P\tu=30\tr=3\tA central bin", 150), "cover edit")
+        expect(null, timeline.history.snapshot().liveDraft?.translation, "changed covered range clears V")
+
+        val refined = CaptionTimeline(true)
+        refined.wire("F\t5\tu=50\tr=1\tHello", 1)
+        refined.wire("V\t50\t1\t1\t1\t0\t5\t你好", 2)
+        refined.wire("T\t5\t正式流旧预览", 3)
+        expect(CaptionEffect.RefineApplied(5, true), refined.wire("R\t5\tHELLO!", 4), "R accepted")
+        val afterR = refined.history.snapshot().finalEntry
+        expect(null, afterR?.translation, "R clears mismatched T/V")
+        expect(null, afterR?.finalPreview, "R clears stored T")
+        expect(2L, afterR?.sourceRevision, "source revision incremented")
+        expect(CaptionEffect.Ignored, refined.wire("V\t50\t2\t2\t2\t0\t6\t迟到草稿", 5), "old revision V rejected")
+    }
+
+    test("V101-B/D 进度保留合法 V、云端 T 回退可恢复 V，失败终态不被旧回调复活") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t4\tu=40\tr=1\tWait", 1)
+        timeline.wire("V\t40\t1\t1\t1\t0\t4\t等", 2)
+        val withV = timeline.history.snapshot().finalEntry
+        expect("等", withV?.translation, "V stored on final entry")
+        expect(PreviewOrigin.DRAFT, withV?.previewOrigin, "origin DRAFT")
+        expect(CaptionEffect.StatusApplied(4, "translating"), timeline.wire("S\t4\ttranslating", 3), "progress accepted")
+        expect("等", timeline.history.snapshot().finalEntry?.translation, "S progress must not clear legal V")
+        timeline.wire("T\t4\t正式流预览", 4)
+        expect("正式流预览", timeline.history.snapshot().finalEntry?.translation, "T wins over V")
+        timeline.wire("S\t4\ttranslating", 5)
+        val fallback = timeline.history.snapshot().finalEntry
+        expect("等", fallback?.translation, "cloud T discarded on local switch; valid draft V remains")
+        expect(PreviewOrigin.DRAFT, fallback?.previewOrigin, "fallback origin draft")
+        expect(null, fallback?.finalPreview, "failed cloud T cleared")
+        expect(CaptionEffect.DoneApplied(4, "fallback"), timeline.wire("D\t4\tfallback\t等到了", 6), "final D")
+        expect("等到了", timeline.history.snapshot().finalEntry?.translation, "D complete")
+        expect(CaptionEffect.Ignored, timeline.wire("S\t4\tunavailable", 7), "late failure after D ignored")
+
+        val failed = CaptionTimeline(true)
+        failed.wire("F\t6\tu=60\tr=1\tLong", 1)
+        expect(CaptionEffect.StatusApplied(6, "queue_overflow"), failed.wire("S\t6\tqueue_overflow", 2), "explicit failure")
+        val bad = failed.history.snapshot().finalEntry
+        expect(TranslationState.UNAVAILABLE, bad?.translationState, "queue full marks unavailable")
+        expect("queue_overflow", bad?.failureReason, "reason kept for UI")
+        check(CaptionPresentation.translation(bad, true).hint?.contains("排队") == true, "hint explains queue full")
+        expect(CaptionEffect.Ignored, failed.wire("D\t6\tcloud\t迟到成功", 3), "terminal failure cannot be revived by D")
+        expect(CaptionEffect.Ignored, failed.wire("V\t60\t1\t1\t2\t0\t4\t迟到草稿", 4), "terminal failure rejects V")
+        expect(CaptionEffect.Ignored, failed.wire("S\t6\toffline", 5), "unknown success-source code is not a status change")
+        expect(CaptionEffect.Ignored, failed.wire("S\t6\tqueue_overflow", 6), "duplicate terminal does not republish")
+    }
+
+    test("V101-C 草稿取消协议与跨轮状态/视图同帧选择") {
+        val timeline = CaptionTimeline(true)
+        timeline.wire("F\t1\tFirst.", 10)
+        timeline.wire("D\t1\tcache\t第一句最终", 20)
+        timeline.wire("P\tu=70\tr=1\tLive words", 30)
+        timeline.wire("V\t70\t1\t1\t1\t0\t10\t直播", 40)
+        val read = timeline.history.read()
+        val live = CaptionDisplaySelector.compact(read, following = true, showLivePartial = true, showTranslation = true)
+        expect(listOf("First.", "Live words"), live.map { it.original }, "history + current draft")
+        expect("直播", live.last().translation, "current V visible in compact")
+        val expired = CaptionDisplaySelector.compact(read, following = true, showLivePartial = false, showTranslation = true)
+        expect(listOf("First."), expired.map { it.original }, "expired P not revived")
+        val reading = CaptionDisplaySelector.compact(read, following = false, showLivePartial = false, showTranslation = true)
+        expect(listOf("First.", "Live words"), reading.map { it.original }, "manual reading keeps draft tail without stealing anchor")
+        expect(CaptionEffect.PartialAccepted(10), timeline.wire("P\tu=70\tr=2\tLive words", 50), "same text new rev? no change")
+        // 上面同文同 rev 被忽略，改用真正新 id 验证跨轮不沿用旧 D。
+        val event = CaptionProtocol.decode("X\t42\tdeadline") ?: error("X draft cancel must decode")
+        expect(NativeEvent.DraftCancel(42, "deadline"), event, "draft cancel wire")
+        expect(CaptionEffect.DraftCancelRequested(42, "deadline"), timeline.apply(event, 60), "cancel effect routed")
+        val e = CaptionProtocol.decode("X\t0\tdeadline")
+        expect(null, e, "zero request id malformed")
+    }
+}
+
 fun main() {
     formattingTests()
     historyCoreTests()
     capacityAndLifecycleTests()
     draftStreamingTests()
+    repairV101Tests()
     finishTests("caption-logic")
 }

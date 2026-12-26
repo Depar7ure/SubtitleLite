@@ -18,7 +18,8 @@ data class TranslationConfig internal constructor(
     val target: Int,
     internal val service: CloudService? = null,
     internal val timeoutSeconds: Int = 10,
-    val allowCloudDraft: Boolean = false
+    val allowCloudDraft: Boolean = false,
+    val source: Int = 0
 ) {
     override fun toString() = "TranslationConfig(mode=$mode, target=$target)"
 }
@@ -70,7 +71,8 @@ internal class Profile(val index: Int, val base: String, val model: String, val 
 
 object TranslationSettings {
     internal val providers = listOf("OpenAI", "Kimi", "DeepSeek", "自定义 1", "自定义 2")
-    internal val targets = listOf("中英互译", "简体中文", "英语")
+    internal val targets = LanguageSettings.targetLabels
+    internal val sources = LanguageSettings.sourceLabels
     private val bases = listOf("https://api.openai.com/v1", "https://api.moonshot.cn/v1", "https://api.deepseek.com", "", "")
     private val models = listOf("gpt-4o-mini", "moonshot-v1-8k", "deepseek-v4-flash", "", "")
     private const val ALIAS = "subtitlelite.cloud.v1"
@@ -79,14 +81,38 @@ object TranslationSettings {
     private fun prefs(context: Context) = context.getSharedPreferences("translation_v1", Context.MODE_PRIVATE)
 
     internal fun selected(context: Context) = prefs(context).getInt("provider", 2).takeIf { it in providers.indices } ?: 2
-    internal fun target(context: Context) = prefs(context).getInt("target", 0).takeIf { it in targets.indices } ?: 0
+    /** 原样返回持久化 int；未知码由 `LanguageSettings.validateSettings` 拒绝，不静默映射成中/英。 */
+    internal fun target(context: Context) = prefs(context).getInt("target", 0)
+    internal fun source(context: Context) = prefs(context).getInt("source", 0)
     internal fun timeout(context: Context) = prefs(context).getInt("timeout", 10).coerceIn(3, 20)
     internal fun mode(context: Context) = prefs(context).getInt("mode", 1).takeIf { it in 0..2 } ?: 1
 
-    fun summary(context: Context): String = when (mode(context)) {
-        0 -> "关闭翻译 · 仅原文"
-        2 -> "云端 · ${providers[selected(context)]} · ${targets[target(context)]}"
-        else -> "本地翻译 · ${targets[target(context)]}"
+    /**
+     * 首页三选一入口只写实际会话使用的 mode。选择仅原文或本地会沿用既有撤销行为清除
+     * 云端同意与独立预译同意；选择云端仅在原授权仍有效时直接生效，否则返回 false
+     * 由设置页重新确认，绝不自动恢复已撤销的授权。运行中禁用由首页控制。
+     */
+    @Synchronized
+    internal fun selectMode(context: Context, mode: Int): Boolean {
+        if (mode !in 0..2) return false
+        if (mode == 2) return load(context).mode == 2
+        if (LanguageSettings.validateSettings(mode, source(context), target(context)) != null) return false
+        return prefs(context).edit().putInt("mode", mode)
+            .remove("consent").remove("draft_consent").commit()
+    }
+
+    internal const val EXTRA_PREFERRED_MODE = "preferred_mode"
+
+    fun summary(context: Context): String {
+        val mode = mode(context)
+        if (mode == 0) return "关闭翻译 · 仅原文"
+        val source = source(context)
+        val target = target(context)
+        val invalid = LanguageSettings.validateSettings(mode, source, target)
+        if (invalid != null) return "语言设置无效 · 请在翻译设置中重新选择"
+        val direction = LanguageSettings.describe(source, target)
+        return if (mode == 2) "云端 · ${providers[selected(context)]} · $direction"
+        else "本地翻译 · $direction"
     }
 
     internal fun profile(context: Context, index: Int): Profile {
@@ -101,24 +127,35 @@ object TranslationSettings {
     fun load(context: Context): TranslationConfig {
         val mode = mode(context)
         val target = target(context)
-        if (mode != 2) return TranslationConfig(mode, target)
+        val source = source(context)
+        if (mode != 2) {
+            // 本地仅中英互译；不支持的设置 fail-closed 为关闭翻译，绝不把 RU/DE/JA 降级成中/英。
+            if (LanguageSettings.validateSettings(mode, source, target) != null) {
+                return TranslationConfig(0, target, source = source)
+            }
+            return TranslationConfig(mode, target, source = source)
+        }
+        if (LanguageSettings.validateSettings(mode, source, target) != null) {
+            return TranslationConfig(0, target, source = source)
+        }
         val profile = profile(context, selected(context))
         return try {
             check(prefs(context).getString("consent", null) == binding(profile))
             val timeout = timeout(context)
-            resolve(context, profile, target, timeout, "").copy(
+            resolve(context, profile, target, timeout, "", source).copy(
                 allowCloudDraft = prefs(context).getString("draft_consent", null) ==
-                    draftBinding(profile, target, timeout)
+                    draftBinding(profile, source, target, timeout)
             )
         } catch (_: Exception) {
-            // 密钥丢失、被替换或授权失效时绝不退为匿名云端调用。
-            TranslationConfig(1, target)
+            // 密钥丢失、被替换或授权失效时绝不退为匿名云端调用；本地也仅在中英设置下可用。
+            val fallback = if (LanguageSettings.validateSettings(1, source, target) == null) 1 else 0
+            TranslationConfig(fallback, target, source = source)
         }
     }
 
     private fun binding(profile: Profile) = "v1:${profile.index}:${profile.base}"
-    private fun draftBinding(profile: Profile, target: Int, timeout: Int) =
-        "draft-v1:${binding(profile)}:$target:$timeout:${profile.model}"
+    private fun draftBinding(profile: Profile, source: Int, target: Int, timeout: Int) =
+        "draft-v2:${binding(profile)}:$source:$target:$timeout:${profile.model}"
 
     @Synchronized
     internal fun forgetKey(context: Context, index: Int) {
@@ -131,7 +168,8 @@ object TranslationSettings {
     }
 
     /** 工作线程：仅在测试或已确认保存时解密，不向界面回填已保存的密钥。 */
-    internal fun resolve(context: Context, profile: Profile, target: Int, timeout: Int, replacement: String): TranslationConfig {
+    internal fun resolve(context: Context, profile: Profile, target: Int, timeout: Int, replacement: String,
+        source: Int = 0): TranslationConfig {
         val endpoint = Endpoint.parse(profile.base, profile.custom && profile.http)
         val key = if (replacement.isNotEmpty() || !profile.hasKey) replacement else try {
             val encrypted = prefs(context).getString("key${profile.index}", null) ?: error("missing key")
@@ -144,22 +182,23 @@ object TranslationSettings {
             throw SettingError("无法读取已保存的密钥，请重新输入。")
         }
         profile.validate(endpoint, key)
-        return TranslationConfig(2, target, CloudService(endpoint, profile.model, key), timeout)
+        return TranslationConfig(2, target, CloudService(endpoint, profile.model, key), timeout, source = source)
     }
 
     @Synchronized
     internal fun save(context: Context, mode: Int, target: Int, timeout: Int, profile: Profile?, replacement: String,
-        allowCloudDraft: Boolean = false) {
+        allowCloudDraft: Boolean = false, source: Int = 0) {
+        LanguageSettings.validateSettings(mode, source, target)?.let { throw SettingError(it) }
         val editor = prefs(context).edit().putInt("mode", mode).putInt("target", target)
-            .remove("consent").remove("draft_consent")
+            .putInt("source", source).remove("consent").remove("draft_consent")
         if (mode == 2) {
             requireNotNull(profile)
-            val cloud = requireNotNull(resolve(context, profile, target, timeout, replacement).service)
+            val cloud = requireNotNull(resolve(context, profile, target, timeout, replacement, source).service)
             val i = profile.index
             editor.putInt("provider", i).putInt("timeout", timeout).putString("base$i", profile.base)
                 .putString("model$i", profile.model).putBoolean("http$i", cloud.endpoint.cleartext)
                 .putString("consent", binding(profile))
-            if (allowCloudDraft) editor.putString("draft_consent", draftBinding(profile, target, timeout))
+            if (allowCloudDraft) editor.putString("draft_consent", draftBinding(profile, source, target, timeout))
             if (cloud.key.isEmpty()) editor.remove("key$i")
             else if (replacement.isNotEmpty()) {
                 val cipher = Cipher.getInstance(TRANSFORMATION)

@@ -1,3 +1,4 @@
+use crate::boundary::{BoundaryGate, BoundaryPolicy};
 use crate::event_queue::EventQueue;
 pub(crate) use crate::event_queue::MAX_EVENT_BYTES;
 use crate::postprocess::{Config, DraftHandle, DraftService, Lane, PostWorker};
@@ -10,7 +11,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 const SAMPLE_RATE: i32 = 16_000;
-const VAD_TAIL_SAMPLES: usize = 7_680;
 const AUDIO_CAPACITY: usize = 24;
 type Opaque = *const c_void;
 
@@ -21,7 +21,7 @@ unsafe extern "C" {
         j: *const c_char,
         t: *const c_char,
     ) -> Opaque;
-    fn subtitle_sherpa_vad(model: *const c_char) -> Opaque;
+    fn subtitle_sherpa_vad(model: *const c_char, min_silence_seconds: f32) -> Opaque;
     fn subtitle_sherpa_result_text(result: Opaque) -> *const c_char;
     fn SherpaOnnxCreateOnlineStream(rec: Opaque) -> Opaque;
     fn SherpaOnnxDestroyOnlineRecognizer(rec: Opaque);
@@ -82,7 +82,7 @@ struct StreamingAsr {
     rec: Opaque,
     stream: Opaque,
     last: String,
-    tail: Option<usize>,
+    gate: BoundaryGate,
     vad: Vad,
     seq: u64,
     segment: Vec<i16>,
@@ -90,7 +90,7 @@ struct StreamingAsr {
 }
 
 impl StreamingAsr {
-    fn load(dir: &Path) -> Option<Self> {
+    fn load(dir: &Path, policy: BoundaryPolicy) -> Option<Self> {
         let path = |name| CString::new(dir.join(name).as_os_str().as_encoded_bytes()).ok();
         let encoder = path("encoder.onnx")?;
         let decoder = path("decoder.onnx")?;
@@ -100,7 +100,7 @@ impl StreamingAsr {
         // SAFETY: the upstream factories copy their configs during creation; all paths are
         // non-null, NUL-terminated and live during calls. Android validates files before init.
         unsafe {
-            let vad_ptr = subtitle_sherpa_vad(vad_path.as_ptr());
+            let vad_ptr = subtitle_sherpa_vad(vad_path.as_ptr(), policy.min_silence_seconds());
             if vad_ptr.is_null() {
                 return None;
             }
@@ -123,7 +123,7 @@ impl StreamingAsr {
                 rec,
                 stream,
                 last: String::new(),
-                tail: None,
+                gate: BoundaryGate::new(policy.tuning.tail_samples),
                 vad,
                 seq: 0,
                 segment: Vec::new(),
@@ -140,13 +140,11 @@ impl StreamingAsr {
         lane: Option<&Lane>,
         draft: Option<&DraftHandle>,
     ) {
-        if self.vad.segment_ended(pcm) {
-            self.tail = Some(VAD_TAIL_SAMPLES);
-        } else if self.tail.is_some() && self.vad.is_speech() {
-            self.tail = None;
-        } else if let Some(left) = self.tail.as_mut() {
-            *left = left.saturating_sub(pcm.len());
-        }
+        // 只有 Silero VAD 报告真实段结束才启动尾窗；阈值由句界档位决定，默认与 Alpha1 相同。
+        // 尾窗期间重新检测到语音会取消倒计时，避免抢在下一句开头前切成两条。
+        let tail_end =
+            self.gate
+                .observe(self.vad.segment_ended(pcm), self.vad.is_speech(), pcm.len());
         // SAFETY: rec/stream are valid and exclusively used on this thread. The waveform
         // call consumes the correctly sized slice during the call.
         let (decoded, endpoint) = unsafe {
@@ -171,7 +169,7 @@ impl StreamingAsr {
         if cancelled.load(Ordering::Relaxed) {
             return;
         }
-        let ended = endpoint || self.tail == Some(0);
+        let ended = endpoint || tail_end;
         if decoded || ended {
             let text = self.text();
             let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -194,11 +192,14 @@ impl StreamingAsr {
                     if let Some(post) = lane {
                         post.submit(self.seq, text, samples);
                     }
+                } else if let Some(service) = draft {
+                    // 空端点同样结束本轮临时段的生命周期；下一轮 P 必须获得新的独立 ID。
+                    service.endpoint_reset();
                 }
                 // SAFETY: both handles are valid and exclusively used on this worker.
                 unsafe { SherpaOnnxOnlineStreamReset(self.rec, self.stream) };
                 self.last.clear();
-                self.tail = None;
+                self.gate.clear();
             } else if !text.is_empty() && text != self.last {
                 let tagged = draft
                     .and_then(|service| service.partial(&text, now_ms))
@@ -259,6 +260,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(dir: &Path, cfg: Config) -> Option<Self> {
+        let boundary = BoundaryPolicy::for_profile(cfg.boundary)?;
         let dir = dir.to_path_buf();
         let (audio, input) = mpsc::sync_channel::<Box<[i16]>>(AUDIO_CAPACITY);
         let (boot_tx, boot_rx) = mpsc::sync_channel(0);
@@ -277,7 +279,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("subtitle-asr".to_owned())
             .spawn(move || {
-                let mut model = StreamingAsr::load(&dir);
+                let mut model = StreamingAsr::load(&dir, boundary);
                 if boot_tx.send(model.is_some()).is_err() {
                     return;
                 }

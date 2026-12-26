@@ -22,7 +22,8 @@ internal sealed interface NativeEvent {
     data class Preview(val seq: Long, val text: String) : NativeEvent
     data class Status(val seq: Long, val code: String) : NativeEvent
     data class Done(val seq: Long, val provider: String, val text: String) : NativeEvent
-    data class CloudRequest(val seq: Long, val target: Int, val source: String) : NativeEvent
+    /** C 线协议：`C\tseq\tsourceCode\ttargetCode\ttext`；方向已由 Rust 解析且必须通过云端能力门。 */
+    data class CloudRequest(val seq: Long, val direction: TranslationDirection, val text: String) : NativeEvent
     data class EngineError(val code: String) : NativeEvent
     data class Overflow(val dropped: Long, val firstSeq: Long?, val lastSeq: Long?) : NativeEvent
     data class Draft(
@@ -30,9 +31,11 @@ internal sealed interface NativeEvent {
         val startByte: Int, val endByte: Int, val text: String
     ) : NativeEvent
     data class DraftCloudRequest(
-        val requestId: Long, val utteranceId: Long, val revision: Long, val target: Int,
-        val startByte: Int, val endByte: Int, val source: String
+        val requestId: Long, val utteranceId: Long, val revision: Long,
+        val direction: TranslationDirection, val startByte: Int, val endByte: Int, val text: String
     ) : NativeEvent
+    /** Rust 已对超时预译请求收尾，要求取消对应真实 HTTP 传输；旧回包随后在 Rust 被忽略。 */
+    data class DraftCancel(val requestId: Long, val reason: String) : NativeEvent
 }
 
 internal object CaptionProtocol {
@@ -67,17 +70,19 @@ internal object CaptionProtocol {
                 NativeEvent.Draft(utterance, span, revision, request, start, end, f[6])
             }
             'Q' -> {
-                val f = payload.split('\t', limit = 7)
-                if (f.size != 7) return null
+                val f = payload.split('\t', limit = 8)
+                if (f.size != 8) return null
                 val request = f[0].toLongOrNull() ?: return null
                 val utterance = f[1].toLongOrNull() ?: return null
                 val revision = f[2].toLongOrNull() ?: return null
-                val target = f[3].toIntOrNull() ?: return null
-                val start = f[4].toIntOrNull() ?: return null
-                val end = f[5].toIntOrNull() ?: return null
-                if (request <= 0 || utterance <= 0 || revision < 0 || target !in 1..2 ||
-                    start < 0 || end < start || f[6].isBlank()) return null
-                NativeEvent.DraftCloudRequest(request, utterance, revision, target, start, end, f[6])
+                val from = LanguageCode.fromWire(f[3]) ?: return null
+                val to = LanguageCode.fromWire(f[4]) ?: return null
+                val direction = TranslationDirection(from, to)
+                val start = f[5].toIntOrNull() ?: return null
+                val end = f[6].toIntOrNull() ?: return null
+                if (request <= 0 || utterance <= 0 || revision < 0 || start < 0 || end < start ||
+                    f[7].isBlank() || !TranslationCapabilities.cloudSupports(direction)) return null
+                NativeEvent.DraftCloudRequest(request, utterance, revision, direction, start, end, f[7])
             }
             'F', 'R', 'T', 'S', 'D', 'C' -> {
                 val seqEnd = payload.indexOf('\t')
@@ -104,10 +109,13 @@ internal object CaptionProtocol {
                         NativeEvent.Done(seq, provider, rest.substring(providerEnd + 1))
                     }
                     else -> {
-                        val targetEnd = rest.indexOf('\t')
-                        if (targetEnd <= 0) return null
-                        val target = rest.substring(0, targetEnd).toIntOrNull() ?: return null
-                        NativeEvent.CloudRequest(seq, target, rest.substring(targetEnd + 1))
+                        val fields = rest.split('\t', limit = 3)
+                        if (fields.size != 3) return null
+                        val from = LanguageCode.fromWire(fields[0]) ?: return null
+                        val to = LanguageCode.fromWire(fields[1]) ?: return null
+                        val direction = TranslationDirection(from, to)
+                        if (fields[2].isBlank() || !TranslationCapabilities.cloudSupports(direction)) return null
+                        NativeEvent.CloudRequest(seq, direction, fields[2])
                     }
                 }
             }
@@ -121,6 +129,12 @@ internal object CaptionProtocol {
                 if (fields[1] != "-" && first == null) return null
                 if (fields[2] != "-" && last == null) return null
                 NativeEvent.Overflow(dropped, first, last)
+            }
+            'X' -> {
+                val fields = payload.split('\t', limit = 2)
+                val request = fields[0].toLongOrNull() ?: return null
+                if (request <= 0) return null
+                NativeEvent.DraftCancel(request, fields.getOrElse(1) { "" })
             }
             else -> null
         }
@@ -150,13 +164,14 @@ internal sealed interface CaptionEffect {
     data class PreviewApplied(val seq: Long) : CaptionEffect
     data class StatusApplied(val seq: Long, val code: String) : CaptionEffect
     data class DoneApplied(val seq: Long, val provider: String) : CaptionEffect
-    data class CloudRequested(val seq: Long, val target: Int, val source: String) : CaptionEffect
+    data class CloudRequested(val seq: Long, val direction: TranslationDirection, val text: String) : CaptionEffect
     data class EngineStopped(val code: String) : CaptionEffect
     data class OverflowReported(val dropped: Long, val firstSeq: Long?, val lastSeq: Long?) : CaptionEffect
     data class DraftApplied(val utteranceId: Long, val spanId: Long) : CaptionEffect
     data class DraftCloudRequested(
-        val requestId: Long, val utteranceId: Long, val target: Int, val source: String
+        val requestId: Long, val utteranceId: Long, val direction: TranslationDirection, val text: String
     ) : CaptionEffect
+    data class DraftCancelRequested(val requestId: Long, val reason: String) : CaptionEffect
     data object Ignored : CaptionEffect
 }
 
@@ -164,8 +179,8 @@ internal sealed interface CaptionEffect {
  * 纯 Kotlin 的字幕入口：原文只在 P/F/R 的非空完整候选上格式化和限长一次，
  * 译文只限长不格式化；翻译状态与文本在同一个历史对象中配对。
  */
-internal class CaptionTimeline(translationEnabled: Boolean) {
-    val history = CaptionHistory(translationEnabled)
+internal class CaptionTimeline(translationEnabled: Boolean, showTranslation: Boolean = true) {
+    val history = CaptionHistory(translationEnabled, showTranslation)
 
     fun setTranslationEnabled(enabled: Boolean) {
         history.setTranslationEnabled(enabled)
@@ -198,8 +213,9 @@ internal class CaptionTimeline(translationEnabled: Boolean) {
             else CaptionEffect.Ignored
         }
         is NativeEvent.Status -> {
-            history.onTranslationStatus(event.seq, event.code, now)
-            CaptionEffect.StatusApplied(event.seq, event.code)
+            if (history.onTranslationStatus(event.seq, event.code, now))
+                CaptionEffect.StatusApplied(event.seq, event.code)
+            else CaptionEffect.Ignored
         }
         is NativeEvent.Done -> {
             val provider = event.provider.trim().takeIf { it.isNotEmpty() }?.take(32) ?: return CaptionEffect.Ignored
@@ -208,7 +224,7 @@ internal class CaptionTimeline(translationEnabled: Boolean) {
             else if (history.onTranslationDone(event.seq, text, now)) CaptionEffect.DoneApplied(event.seq, provider)
             else CaptionEffect.Ignored
         }
-        is NativeEvent.CloudRequest -> CaptionEffect.CloudRequested(event.seq, event.target, event.source)
+        is NativeEvent.CloudRequest -> CaptionEffect.CloudRequested(event.seq, event.direction, event.text)
         is NativeEvent.EngineError -> {
             history.onEngineStopped(now)
             CaptionEffect.EngineStopped(event.code)
@@ -224,6 +240,7 @@ internal class CaptionTimeline(translationEnabled: Boolean) {
             else CaptionEffect.Ignored
         }
         is NativeEvent.DraftCloudRequest ->
-            CaptionEffect.DraftCloudRequested(event.requestId, event.utteranceId, event.target, event.source)
+            CaptionEffect.DraftCloudRequested(event.requestId, event.utteranceId, event.direction, event.text)
+        is NativeEvent.DraftCancel -> CaptionEffect.DraftCancelRequested(event.requestId, event.reason)
     }
 }

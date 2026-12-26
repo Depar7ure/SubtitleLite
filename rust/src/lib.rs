@@ -19,3 +19,9 @@ mod final_asr;
 mod postprocess;
 #[cfg(any(target_os = "android", test))]
 mod translation;
+
+#[cfg(any(target_os = "android", test))]
+mod final_plan;
+
+#[cfg(any(target_os = "android", test))]
+mod boundary;

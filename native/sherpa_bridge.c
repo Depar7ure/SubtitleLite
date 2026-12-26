@@ -21,11 +21,13 @@ const SherpaOnnxOnlineRecognizer *subtitle_sherpa_recognizer(
     return SherpaOnnxCreateOnlineRecognizer(&c);
 }
 
-const SherpaOnnxVoiceActivityDetector *subtitle_sherpa_vad(const char *model) {
+const SherpaOnnxVoiceActivityDetector *subtitle_sherpa_vad(const char *model, float min_silence_seconds) {
     SherpaOnnxVadModelConfig c = {0};
     c.silero_vad.model = model;
     c.silero_vad.threshold = 0.50f;
-    c.silero_vad.min_silence_duration = 0.5f;
+    /* 句界档位由 Rust 的 BoundaryPolicy 决定并校验范围；无效输入回退 Alpha1 的 0.50 s。 */
+    c.silero_vad.min_silence_duration = (min_silence_seconds >= 0.20f && min_silence_seconds <= 2.0f)
+        ? min_silence_seconds : 0.5f;
     c.silero_vad.min_speech_duration = 0.25f;
     c.silero_vad.window_size = 512;
     c.silero_vad.max_speech_duration = 30.0f;

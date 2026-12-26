@@ -35,12 +35,14 @@ import android.widget.Toast
 import kotlin.math.roundToInt
 
 class TranslationSettingsActivity : Activity() {
-    private val primary = Color.rgb(17, 103, 93)
-    private val ink = Color.rgb(21, 46, 48)
-    private val muted = Color.rgb(80, 101, 102)
+    private lateinit var palette: ThemeRoles
+    private val primary: Int get() = palette.primary
+    private val ink: Int get() = palette.onSurface
+    private val muted: Int get() = palette.onSurfaceVariant
     private val timeouts = listOf(5, 10, 15, 20)
     private lateinit var panel: LinearLayout
     private lateinit var mode: Spinner
+    private lateinit var source: Spinner
     private lateinit var target: Spinner
     private lateinit var provider: Spinner
     private lateinit var timeout: Spinner
@@ -60,10 +62,13 @@ class TranslationSettingsActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
+        val initial = AppTheme.roles(this)
+        setTheme(if (initial.isDark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(savedInstanceState)
+        palette = AppTheme.roles(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.rgb(243, 247, 246))
+            setBackgroundColor(palette.surface)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
         }
@@ -83,13 +88,18 @@ class TranslationSettingsActivity : Activity() {
         setContentView(scroll)
         if (Build.VERSION.SDK_INT >= 30) {
             val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(light, light)
+            val wanted = if (palette.isDark) 0 else light
+            window.insetsController?.setSystemBarsAppearance(wanted, light)
         }
         panel.label("翻译设置", 25, true)
         panel.label("保存后，下次开始识别时生效。默认在本机翻译，模型不可用时保留原文。")
         val general = card()
-        mode = general.choice("翻译方式", listOf("关闭 · 仅原文", "本地翻译", "云端翻译"), TranslationSettings.mode(this))
-        target = general.choice("目标语言", listOf("自动 · 中英互译", "简体中文", "英语"), TranslationSettings.target(this))
+        val preferredMode = intent.getIntExtra(TranslationSettings.EXTRA_PREFERRED_MODE, -1)
+            .takeIf { it in 0..2 } ?: TranslationSettings.mode(this)
+        mode = general.choice("翻译方式", listOf("关闭 · 仅原文", "本地翻译", "云端翻译"), preferredMode)
+        source = general.choice("源语言", TranslationSettings.sources, TranslationSettings.source(this).coerceIn(0, 5))
+        target = general.choice("目标语言", TranslationSettings.targets, TranslationSettings.target(this).coerceIn(0, 5))
+        general.label("本地模型只做中英互译；俄语、德语、日语只在云端翻译中可用。自动源只区分中文/英语文字，俄德日作为源语言请明确选择。")
 
         cloud = card()
         cloud.label("云端服务", 19, true)
@@ -124,9 +134,16 @@ class TranslationSettingsActivity : Activity() {
         panel.action("保存设置", true) {
             val selectedMode = mode.selectedItemPosition
             val language = target.selectedItemPosition
-            if (selectedMode == 2) confirmCloud(test = false) else worker("正在保存…", finishOnSuccess = true) {
-                TranslationSettings.save(applicationContext, selectedMode, language, 10, null, "", allowCloudDraft = false)
-                "翻译设置已保存"
+            val from = source.selectedItemPosition
+            if (selectedMode == 2) confirmCloud(test = false)
+            else {
+                val error = LanguageSettings.validateSettings(selectedMode, from, language)
+                if (error != null) { notifyUser(error); return@action }
+                worker("正在保存…", finishOnSuccess = true) {
+                    TranslationSettings.save(applicationContext, selectedMode, language, 10, null, "",
+                        allowCloudDraft = false, source = from)
+                    "翻译设置已保存"
+                }
             }
         }
         panel.action("返回，不保存修改") { finish() }
@@ -154,6 +171,7 @@ class TranslationSettingsActivity : Activity() {
     private fun updateMode(index: Int) {
         cloud.visibility = if (index == 2) View.VISIBLE else View.GONE
         target.isEnabled = index != 0
+        source.isEnabled = index != 0
         status.text = ""
     }
 
@@ -205,7 +223,13 @@ class TranslationSettingsActivity : Activity() {
             return
         }
         val language = target.selectedItemPosition
+        val from = source.selectedItemPosition
         val limit = timeouts[timeout.selectedItemPosition]
+        if (!test) {
+            LanguageSettings.validateSettings(2, from, language)?.let { notifyUser(it); return }
+        }
+        val directionLine = if (test) "连接测试方向：英语 → 简体中文（固定测试词 Hello，不涉及字幕）"
+        else "翻译方向：${LanguageSettings.describe(from, language)}"
         val disclosure = if (test) "仅发送固定测试词“Hello”，不会发送字幕或保存设置。"
             else if (allowDraft.isChecked)
                 "从下次识别开始，定稿与尚未定稿的临时片段都可能发给以下服务（同一前缀会重复发送、识别错误也可能发送，且服务可能留存并按用量收费），不发送音频。取消勾选并保存即可撤销云端预译；选择本地或关闭并保存即可撤销全部云端翻译。"
@@ -213,23 +237,23 @@ class TranslationSettingsActivity : Activity() {
         val auth = if (replacement.isNotEmpty() || profile.hasKey) "请求携带此预设的 API Key。" else "请求不含 API Key。"
         val warning = if (endpoint.cleartext) "\n\n警告：HTTP 不加密，同一网络中的其他人可能看到或篡改文字。" else ""
         AlertDialog.Builder(this).setTitle(if (test) "发送测试请求？" else if (allowDraft.isChecked) "允许发送定稿与临时片段？" else "允许发送定稿字幕？")
-            .setMessage("$disclosure\n\n${endpoint.completionUrl}\n\n${auth}服务可能留存文字并按用量收费。请确认地址可信。$warning")
+            .setMessage("$directionLine\n\n$disclosure\n\n${endpoint.completionUrl}\n\n${auth}服务可能留存文字并按用量收费。请确认地址可信。$warning")
             .setNegativeButton("取消", null).setPositiveButton(if (test) "仅测试一次" else "同意并保存") { _, _ ->
                 withLanPermission(endpoint) {
                     if (test) worker("正在测试连接…") {
-                        val config = TranslationSettings.resolve(applicationContext, profile, language, limit, replacement)
+                        val config = TranslationSettings.resolve(applicationContext, profile, language, limit, replacement, from)
                         val transport = CloudTransport(config)
                         testing = transport
                         if (disposed) transport.cancel()
                         try {
-                            transport.translate("Hello", 1) {}
+                            transport.translate("Hello", TranslationDirection(LanguageCode.EN, LanguageCode.ZH)) {}
                             "已收到译文。测试成功，设置尚未保存。"
                         } finally {
                             testing = null
                         }
                     } else worker("正在保存…", finishOnSuccess = true) {
                         TranslationSettings.save(applicationContext, 2, language, limit, profile, replacement,
-                            allowCloudDraft = allowDraft.isChecked)
+                            allowCloudDraft = allowDraft.isChecked, source = from)
                         "云端设置已保存"
                     }
                 }
@@ -266,6 +290,7 @@ class TranslationSettingsActivity : Activity() {
                 if (disposed || isFinishing) return@runOnUiThread
                 enable(panel, true)
                 target.isEnabled = mode.selectedItemPosition != 0
+                source.isEnabled = mode.selectedItemPosition != 0
                 if (result.isSuccess) {
                     complete()
                     notifyUser(result.getOrThrow())
@@ -303,7 +328,7 @@ class TranslationSettingsActivity : Activity() {
     private fun card() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16), dp(6), dp(16), dp(12))
-        background = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(14).toFloat() }
+        background = GradientDrawable().apply { setColor(palette.card); cornerRadius = dp(14).toFloat() }
         panel.addView(this, params(16))
     }
 
@@ -350,8 +375,8 @@ class TranslationSettingsActivity : Activity() {
     private fun LinearLayout.action(title: String, emphasis: Boolean = false, action: () -> Unit) = Button(context).apply {
         text = title
         isAllCaps = false
-        setTextColor(if (emphasis) Color.WHITE else primary)
-        backgroundTintList = ColorStateList.valueOf(if (emphasis) primary else Color.rgb(225, 241, 237))
+        setTextColor(if (emphasis) palette.onPrimary else palette.onSecondaryContainer)
+        backgroundTintList = ColorStateList.valueOf(if (emphasis) primary else palette.secondaryContainer)
         setOnClickListener { action() }
         addView(this, params(6))
     }

@@ -45,6 +45,19 @@ extern "C" void *plamo_open(const char *path) noexcept {
 
 extern "C" void plamo_close(void *ptr) noexcept { delete static_cast<Engine *>(ptr); }
 
+// 真实模板化 prompt 的 token 数（含指令/语言标记）；Rust 在调用 plamo_begin 之前据此分块。
+// 返回 >=0 为计数；负值（取绝对值）为所需容量大于本地缓冲区时的 token 总数；-1 表示失败。
+extern "C" int32_t plamo_prompt_tokens(void *ptr, const char *prompt, int32_t size) noexcept {
+    try {
+        auto &e = *static_cast<Engine *>(ptr);
+        if (!e.vocab || !prompt || size <= 0) return -1;
+        llama_token tokens[512];
+        const int32_t count = llama_tokenize(e.vocab, prompt, size, tokens, 512, true, true);
+        if (count < 0) return -count;
+        return count;
+    } catch (...) { return -1; }
+}
+
 extern "C" bool plamo_begin(void *ptr, const char *prompt, int32_t size) noexcept {
     try {
         auto &e = *static_cast<Engine *>(ptr);

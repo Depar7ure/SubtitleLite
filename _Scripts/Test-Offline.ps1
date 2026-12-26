@@ -76,7 +76,8 @@ New-Item -ItemType Directory -Path $testsOut -Force | Out-Null
 $sourceDir = Join-Path $root 'app\src\main\kotlin\com\harness\subtitlelite'
 $pure = @('CaptionFormatter.kt', 'CaptionEvents.kt', 'CaptionHistory.kt', 'CaptionPresentation.kt',
     'OverlayReader.kt', 'OverlayGeometry.kt', 'OverlayGestures.kt', 'CompactViewport.kt',
-    'AdaptiveOverlayPolicy.kt') | ForEach-Object { Join-Path $sourceDir $_ }
+    'AdaptiveOverlayPolicy.kt', 'LanguageCapabilities.kt', 'OverlayStylePolicy.kt',
+    'RunLogStore.kt', 'TranscriptStore.kt') | ForEach-Object { Join-Path $sourceDir $_ }
 $testFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests\kotlin') -Filter '*.kt' -File | ForEach-Object FullName)
 $testCompileArgs = @('-Djava.awt.headless=true', '-cp', "$KotlinLibDir\*",
     'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-jvm-target', '1.8',
@@ -86,8 +87,12 @@ $repoProperty = '-Dsubtitlelite.repo=' + $root
 $testClasspath = "$testsOut;$stdlib"
 $captionReport = '-Dsubtitlelite.report=' + (Join-Path $run 'caption-logic-tests.txt')
 $overlayReport = '-Dsubtitlelite.report=' + (Join-Path $run 'overlay-logic-tests.txt')
+$compatReport = '-Dsubtitlelite.report=' + (Join-Path $run 'compatibility-probe.txt')
+$alpha2Report = '-Dsubtitlelite.report=' + (Join-Path $run 'alpha2-logic-tests.txt')
 Invoke-Process 'caption-logic-tests' $java @($repoProperty, $captionReport, '-cp', $testClasspath, 'com.harness.subtitlelite.CaptionLogicTestsKt') 'caption-logic-tests.txt'
+Invoke-Process 'compatibility-probe' $java @($repoProperty, $compatReport, '-cp', $testClasspath, 'com.harness.subtitlelite.CompatibilityProbeKt') 'compatibility-probe.txt'
 Invoke-Process 'overlay-logic-tests' $java @($repoProperty, $overlayReport, '-cp', $testClasspath, 'com.harness.subtitlelite.OverlayLogicTestsKt') 'overlay-logic-tests.txt'
+Invoke-Process 'alpha2-logic-tests' $java @($repoProperty, $alpha2Report, '-cp', $testClasspath, 'com.harness.subtitlelite.Alpha2LogicTestsKt') 'alpha2-logic-tests.txt'
 
 $rustExe = Join-Path $run 'rust-host-tests.exe'
 Invoke-Process 'rust-host-compile' $Rustc @('--edition', '2024', '--test', '--target', $RustTestTarget,

@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -26,6 +27,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -47,22 +49,28 @@ class MainActivity : Activity() {
         const val IMPORT_MODEL_REQUEST = 4
         const val OVERLAY_REQUEST = 5
         const val OVERLAY_AND_START_REQUEST = 6
+        const val FONT_PICK_REQUEST = 7
         const val KEY_REQUEST_PENDING = "requestPending"
         const val KEY_PENDING_RECOGNITION = "pendingRecognition"
         const val KEY_MODEL_PICKER_PENDING = "modelPickerPending"
         const val EXPORT_HINT = "仅在手动保存时写入应用私有目录，每次覆盖上一份。"
-        val ink = Color.rgb(21, 46, 48)
-        val muted = Color.rgb(80, 101, 102)
-        val accent = Color.rgb(17, 103, 93)
-        val tint = Color.rgb(222, 241, 236)
-        val canvasColor = Color.rgb(243, 247, 246)
-        val warning = Color.rgb(156, 55, 39)
         val exportingLog = AtomicBoolean(false)
         val importingModel = AtomicBoolean(false)
         @Volatile var modelImportMessage = ""
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private lateinit var palette: ThemeRoles
+    private val ink: Int get() = palette.onSurface
+    private val muted: Int get() = palette.onSurfaceVariant
+    private val accent: Int get() = palette.primary
+    private val tint: Int get() = palette.secondaryContainer
+    private val onTint: Int get() = palette.onSecondaryContainer
+    private val onAccent: Int get() = palette.onPrimary
+    private val canvasColor: Int get() = palette.surface
+    private val warning: Int get() = palette.error
+    private val cardColor: Int get() = palette.card
+    private val outlineColor: Int get() = palette.outline
     private val refresh = object : Runnable {
         override fun run() {
             val state = CaptureService.state()
@@ -80,8 +88,15 @@ class MainActivity : Activity() {
     private lateinit var guidance: TextView
     private lateinit var recognitionStatus: TextView
     private lateinit var partialCaption: TextView
+    private lateinit var partialTranslation: TextView
     private lateinit var finalCaption: TextView
     private lateinit var translationCaption: TextView
+    private lateinit var captionTranslationToggle: Switch
+    private lateinit var modeOriginal: Button
+    private lateinit var modeLocal: Button
+    private lateinit var modeCloud: Button
+    private lateinit var modeNote: TextView
+    private var captionExpanded = false
     private lateinit var translationStatus: TextView
     private lateinit var captionHealth: TextView
     private lateinit var translationSummary: TextView
@@ -109,10 +124,15 @@ class MainActivity : Activity() {
     private var notificationsReady = false
     private var overlayReady = false
     private var diagnosticOpen = false
+    private var pendingFontSlot: String? = null
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
+        val initial = AppTheme.roles(this)
+        setTheme(if (initial.isDark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(savedInstanceState)
+        palette = AppTheme.roles(this)
+        Persistence.initialize(applicationContext)
         requestPending = savedInstanceState?.getBoolean(KEY_REQUEST_PENDING) ?: false
         pendingRecognition = savedInstanceState?.getBoolean(KEY_PENDING_RECOGNITION) ?: false
         modelPickerPending = savedInstanceState?.getBoolean(KEY_MODEL_PICKER_PENDING) ?: false
@@ -142,7 +162,8 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 30) {
             val appearance = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(appearance, appearance)
+            val wanted = if (palette.isDark) 0 else appearance
+            window.insetsController?.setSystemBarsAppearance(wanted, appearance)
         }
 
         val header = row(panel)
@@ -166,11 +187,29 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         partialCaption = caption(preview, 20, ink)
+        partialTranslation = caption(preview, 18, accent)
         finalCaption = caption(preview, 18, ink)
         translationCaption = caption(preview, 18, accent)
+        for (view in listOf(partialCaption, partialTranslation, finalCaption, translationCaption)) {
+            view.setOnClickListener {
+                captionExpanded = !captionExpanded
+                render()
+            }
+        }
+        addText(preview, "点按字幕可展开或收起全文；首页省略显示不改写正文。", 12, 2)
         status = addText(preview, "", 14, 10)
         translationStatus = addText(preview, "", 13, 4, accent)
         captionHealth = addText(preview, "", 13, 4, warning)
+        captionTranslationToggle = Switch(this).apply {
+            text = "显示译文（仅影响显示）"
+            textSize = 15f
+            setTextColor(ink)
+            minHeight = dp(48)
+            switchPadding = dp(8)
+            setOnClickListener { toggleDisplayTranslation(isChecked) }
+            addView(preview, this, 4)
+        }
+        addText(preview, "运行时切换只隐藏或显示译文；翻译请求、云端授权、已完成译文与历史都保持。", 12, 0)
         guidance = addText(panel, "", 14, 10, warning).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -183,9 +222,27 @@ class MainActivity : Activity() {
         }.apply {
             textSize = 18f
             minHeight = dp(56)
-            setTextColor(Color.WHITE)
+            setTextColor(onAccent)
         }
         addText(panel, "每次开始需授权系统投屏。只取允许采集的播放音频，不录麦克风或画面。可从通知栏停止。", 13, 8)
+
+        // 首页直接三选一，仍只写 TranslationSettings.mode；运行中不热切换，停止后再启动生效。
+        val quick = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        addView(panel, quick, 8)
+        modeOriginal = addButton(quick, "仅原文", 0) { selectCaptureMode(0) }
+        modeLocal = addButton(quick, "本地翻译", 0) { selectCaptureMode(1) }
+        modeCloud = addButton(quick, "云端翻译", 0) { selectCaptureMode(2) }
+        for (button in listOf(modeOriginal, modeLocal, modeCloud)) {
+            button.layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            button.textSize = 15f
+            button.setPadding(dp(6), dp(8), dp(6), dp(8))
+        }
+        modeNote = addText(panel, "", 13, 4)
 
         val options = section(panel, 16)
         val mode = row(options)
@@ -216,6 +273,9 @@ class MainActivity : Activity() {
         }
         overlayStyle = addButton(display, "字幕样式", 0, ::editStyle)
         overlayStatus = addText(options, "", 13, 4)
+        addButton(options, "运行日志与会话记录（最近 5 份）", 8) {
+            startActivity(Intent(this, LogsActivity::class.java))
+        }
 
         val models = section(panel, 12)
         addText(models, "本机模型", 17, 0, ink, true)
@@ -300,7 +360,8 @@ class MainActivity : Activity() {
         val contents = if (style.showTranslation) "原文和可用译文" else "仅原文"
         val movement = if (style.moveMode == OverlaySettings.BUTTON) "悬浮按钮" else "长按字幕条"
         overlayStatus.text = when {
-            floating -> "$position · ${style.fontSp} sp · 不透明度 ${style.opacity}% · $contents · $movement"
+            floating -> "$position · 原文 ${style.visual.source.fontSp}sp / 译文 ${style.visual.translation.fontSp}sp" +
+                " · 尺寸 ${style.visual.widthPercent}%×${style.visual.heightPercent}% · 不透明度 ${style.opacity}% · $contents · $movement"
             style.enabled -> "悬浮窗未授权，当前仅在应用内显示。"
             else -> "仅在应用内显示。打开后可在其他应用上方看字幕。"
         }
@@ -315,12 +376,110 @@ class MainActivity : Activity() {
         render()
     }
 
+    private fun modeName(mode: Int): String = when (mode) {
+        0 -> "仅原文"
+        2 -> "云端翻译"
+        else -> "本地翻译"
+    }
+
+    /** 首页三选一只写既有翻译方式；云端未授权/已撤销时进入原设置页重新确认。 */
+    private fun selectCaptureMode(mode: Int) {
+        val state = CaptureService.state()
+        if (state.busy || state.recording) return
+        if (mode == 2 && !TranslationSettings.selectMode(this, 2)) {
+            localMessage = "云端翻译需要先在设置页确认服务并保存授权；切出云端会撤销已有授权。"
+            startActivity(Intent(this, TranslationSettingsActivity::class.java)
+                .putExtra(TranslationSettings.EXTRA_PREFERRED_MODE, 2))
+            render()
+            return
+        }
+        if (!TranslationSettings.selectMode(this, mode)) {
+            localMessage = LanguageSettings.validateSettings(
+                mode, TranslationSettings.source(this), TranslationSettings.target(this)
+            ) ?: "未能保存翻译方式，请重试。"
+            render()
+            return
+        }
+        localMessage = ""
+        refreshOptions()
+    }
+
     private fun openSettings(intent: Intent) {
         try {
             localMessage = ""
             startActivity(intent)
         } catch (_: RuntimeException) {
             localMessage = "无法打开设置，请在系统应用管理中选择 SubtitleLite。"
+            render()
+        }
+    }
+
+    /**
+     * 运行中只改变会话显示开关，不触碰翻译路由、授权或请求；无会话时改的是下一次会话的默认显示。
+     */
+    private fun toggleDisplayTranslation(checked: Boolean) {
+        val live = CaptureService.state().captionRead.live
+        if (!live.closed) {
+            if (!CaptureService.setShowTranslation(checked)) {
+                // 会话恰已关闭：回落到默认偏好，不追写已关闭的历史。
+                OverlaySettings.read(this).copy(showTranslation = checked).saveStyle(this)
+            }
+        } else {
+            OverlaySettings.read(this).copy(showTranslation = checked).saveStyle(this)
+        }
+        DebugLog.event("display.translation_toggle", "show=$checked")
+        render()
+    }
+
+    /** 系统文档 picker 只选字体；选完由 OverlayFonts 立即复制并校验到私有目录，不保留外部 URI。 */
+    private fun requestFontImport(slot: String) {
+        try {
+            pendingFontSlot = slot
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*")
+                .putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream")
+                )
+            startActivityForResult(picker, FONT_PICK_REQUEST)
+        } catch (_: RuntimeException) {
+            pendingFontSlot = null
+            localMessage = "无法打开系统字体文件选择器。"
+            render()
+        }
+    }
+
+    private fun importFontFrom(uri: Uri, slot: String) {
+        localMessage = "正在读取并校验字体…"
+        render()
+        val context = applicationContext
+        val work = Runnable {
+            val result = try {
+                val key = OverlayFonts.import(context, uri, slot)
+                val saved = OverlaySettings.read(context)
+                val visual = if (slot == "source") saved.visual.copy(source = saved.visual.source.copy(fontKey = key))
+                else saved.visual.copy(translation = saved.visual.translation.copy(fontKey = key))
+                saved.copy(visual = visual).saveStyle(context)
+                DebugLog.event("font.imported", "slot=$slot")
+                if (slot == "source") "原文字体已导入并保存到应用私有目录。" else "译文字体已导入并保存到应用私有目录。"
+            } catch (_: IOException) {
+                DebugLog.warn("font.import_failed", "slot=$slot reason=io_or_validation")
+                "字体导入失败：请选择有效的 TTF/OTF 字体（不超过 16 MB）。原设置保持。"
+            } catch (_: RuntimeException) {
+                DebugLog.warn("font.import_failed", "slot=$slot reason=system")
+                "字体导入失败：系统拒绝访问所选文件。原设置保持。"
+            }
+            main.post {
+                if (!isDestroyed) {
+                    localMessage = result
+                    refreshOptions()
+                }
+            }
+        }
+        try {
+            Thread(work, "SubtitleLite-FontImport").start()
+        } catch (_: RuntimeException) {
+            localMessage = "无法启动字体导入。"
             render()
         }
     }
@@ -451,6 +610,13 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == FONT_PICK_REQUEST) {
+            val slot = pendingFontSlot
+            pendingFontSlot = null
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null && slot != null) importFontFrom(uri, slot) else render()
+            return
+        }
         if (requestCode == OVERLAY_REQUEST || requestCode == OVERLAY_AND_START_REQUEST) {
             requestPending = false
             // 系统设置页的 resultCode 并不表示授权结果。
@@ -614,12 +780,38 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(10), dp(22), dp(8))
         }
-        val sample = addText(body, "听见每一句", saved.fontSp, 0, Color.WHITE).apply {
-            setPadding(dp(10), dp(12), dp(10), dp(12))
-            gravity = Gravity.CENTER
-            background = rounded(ink)
-            alpha = saved.opacity / 100f
+        var sourceStyle = saved.visual.source
+        var translationStyle = saved.visual.translation
+        var widthPercent = saved.visual.widthPercent
+        var heightPercent = saved.visual.heightPercent
+        var themeMode = saved.visual.themeMode
+        var glass = saved.visual.glass
+        var boundaryProfile = saved.visual.boundaryProfile
+        var dialog: AlertDialog? = null
+        var readVisual: () -> OverlayVisualStyle? = { null }
+        var saveAndDismiss: (OverlayVisualStyle) -> OverlaySettings? = { null }
+
+        val previewSource = addText(body, "原文示例 Aa 你好", 18, 10, Color.WHITE)
+        val previewTranslation = addText(body, "译文示例 Hello 你好", 18, 2, Color.WHITE)
+        fun refreshPreview() {
+            val c = ThemeRules.overlayColors(AppTheme.roles(this, themeMode), glass)
+            val bg = c.contrastBase
+            previewSource.textSize = sourceStyle.fontSp.toFloat()
+            previewSource.setTextColor(OverlayStyleRules.readable(sourceStyle.colorArgb, bg, 3.0))
+            previewSource.typeface = OverlayFonts.resolve(this, sourceStyle.fontKey)
+            previewSource.background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setColor(bg)
+            }
+            previewSource.setPadding(dp(10), dp(8), dp(10), dp(8))
+            previewTranslation.textSize = translationStyle.fontSp.toFloat()
+            previewTranslation.setTextColor(OverlayStyleRules.readable(translationStyle.colorArgb, bg, 3.0))
+            previewTranslation.typeface = OverlayFonts.resolve(this, translationStyle.fontKey)
+            previewTranslation.background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setColor(bg)
+            }
+            previewTranslation.setPadding(dp(10), dp(8), dp(10), dp(8))
         }
+
         fun slider(name: String, suffix: String, low: Int, high: Int, initial: Int, changed: (Int) -> Unit): SeekBar {
             val label = addText(body, "$name   $initial$suffix", 14, 12, ink, true)
             return SeekBar(this).apply {
@@ -633,6 +825,7 @@ class MainActivity : Activity() {
                     override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
                         label.text = "$name   $value$suffix"
                         changed(value)
+                        refreshPreview()
                     }
                     override fun onStartTrackingTouch(bar: SeekBar) = Unit
                     override fun onStopTrackingTouch(bar: SeekBar) = Unit
@@ -640,12 +833,134 @@ class MainActivity : Activity() {
                 body.addView(this, MATCH_PARENT, dp(48))
             }
         }
-        val font = slider("字号", " sp", OverlaySettings.MIN_FONT, OverlaySettings.MAX_FONT, saved.fontSp) {
-            sample.textSize = it.toFloat()
+
+        fun swatchRow(choices: List<Pair<String, Int>>, current: () -> Int, choose: (Int) -> Unit): () -> Unit {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val entries = mutableListOf<Pair<Button, Int>>()
+            val refresh: () -> Unit = {
+                for ((button, color) in entries) {
+                    val selected = color == current()
+                    button.background = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(color)
+                        setStroke(dp(if (selected) 3 else 1), if (selected) accent else outlineColor)
+                    }
+                }
+            }
+            for ((name, color) in choices) {
+                val button = Button(this).apply {
+                    text = ""
+                    isAllCaps = false
+                    minWidth = 0
+                    minHeight = 0
+                    stateListAnimator = null
+                    contentDescription = name
+                    setOnClickListener {
+                        choose(color)
+                        refresh()
+                        refreshPreview()
+                    }
+                }
+                row.addView(button, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(4) })
+                entries += button to color
+            }
+            addView(body, row, 4)
+            return refresh
         }
-        val opacity = slider("不透明度", "%", OverlaySettings.MIN_OPACITY, OverlaySettings.MAX_OPACITY, saved.opacity) {
-            sample.alpha = it / 100f
+
+        fun hexField(initial: Int) = EditText(this).apply {
+            hint = "#RRGGBB"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            filters = arrayOf(android.text.InputFilter.LengthFilter(7))
+            textSize = 15f
+            setTextColor(ink)
+            setHintTextColor(muted)
+            backgroundTintList = ColorStateList.valueOf(accent)
+            minimumHeight = dp(48)
+            setText(OverlayStyleRules.formatHexColor(initial))
         }
+
+        // 原文字体 / 字号 / 颜色（与译文完全独立）。
+        addText(body, "原文样式", 16, 14, accent, true)
+        val sourceFontLabel = addText(body, "原文字体：${OverlayFonts.displayName(sourceStyle.fontKey)}", 13, 2)
+        addButton(body, "选择原文字体（TTF/OTF）", 4) {
+            val visual = readVisual()
+            if (visual != null) {
+                saveAndDismiss(visual)
+                requestFontImport("source")
+            }
+        }
+        addButton(body, "原文字体恢复系统默认", 2) {
+            sourceStyle = sourceStyle.copy(fontKey = "")
+            sourceFontLabel.text = "原文字体：系统默认字体"
+            refreshPreview()
+        }
+        val sourceFont = slider("原文字号", " sp", CaptionTextStyle.MIN_FONT, CaptionTextStyle.MAX_FONT, sourceStyle.fontSp) {
+            sourceStyle = sourceStyle.copy(fontSp = it)
+        }
+        val sourceHex = hexField(sourceStyle.colorArgb)
+        addText(body, "原文颜色（#RRGGBB，或点选下方预设）", 13, 6, muted, true)
+        addView(body, sourceHex, 2)
+        val sourceSwatches = swatchRow(
+            listOf("白色" to 0xFFFFFFFF.toInt(), "浅黄" to 0xFFFFE082.toInt(), "浅蓝" to 0xFFB3E5FC.toInt(),
+                "浅绿" to 0xFFC8E6C9.toInt(), "浅粉" to 0xFFFFCCBC.toInt()),
+            { sourceStyle.colorArgb }
+        ) { color ->
+            sourceStyle = sourceStyle.copy(colorArgb = color)
+            sourceHex.setText(OverlayStyleRules.formatHexColor(color))
+        }
+
+        // 译文字体 / 字号 / 颜色。
+        addText(body, "译文样式", 16, 14, accent, true)
+        val translationFontLabel = addText(body, "译文字体：${OverlayFonts.displayName(translationStyle.fontKey)}", 13, 2)
+        addButton(body, "选择译文字体（TTF/OTF）", 4) {
+            val visual = readVisual()
+            if (visual != null) {
+                saveAndDismiss(visual)
+                requestFontImport("translation")
+            }
+        }
+        addButton(body, "译文字体恢复系统默认", 2) {
+            translationStyle = translationStyle.copy(fontKey = "")
+            translationFontLabel.text = "译文字体：系统默认字体"
+            refreshPreview()
+        }
+        val translationFont = slider("译文字号", " sp", CaptionTextStyle.MIN_FONT, CaptionTextStyle.MAX_FONT, translationStyle.fontSp) {
+            translationStyle = translationStyle.copy(fontSp = it)
+        }
+        val translationHex = hexField(translationStyle.colorArgb)
+        addText(body, "译文颜色（#RRGGBB，或点选下方预设）", 13, 6, muted, true)
+        addView(body, translationHex, 2)
+        val translationSwatches = swatchRow(
+            listOf("默认薄荷" to 0xFFAAFFE3.toInt(), "白色" to 0xFFFFFFFF.toInt(), "浅黄" to 0xFFFFE082.toInt(),
+                "浅蓝" to 0xFFB3E5FC.toInt(), "浅粉" to 0xFFFFCCBC.toInt()),
+            { translationStyle.colorArgb }
+        ) { color ->
+            translationStyle = translationStyle.copy(colorArgb = color)
+            translationHex.setText(OverlayStyleRules.formatHexColor(color))
+        }
+
+        // 可调浮窗尺寸：按 Alpha1 的自适应上限/静默底板的百分比缩放，安全区仍由几何层夹取。
+        addText(body, "浮窗尺寸", 16, 14, accent, true)
+        val widthSlider = slider("浮窗宽度上限", "%", OverlayVisualStyle.MIN_PERCENT, OverlayVisualStyle.MAX_PERCENT, widthPercent) {
+            widthPercent = it
+        }
+        val heightSlider = slider("浮窗高度上限", "%", OverlayVisualStyle.MIN_PERCENT, OverlayVisualStyle.MAX_PERCENT, heightPercent) {
+            heightPercent = it
+        }
+        addButton(body, "重置推荐尺寸（宽高 100%）", 4) {
+            widthPercent = 100
+            heightPercent = 100
+            widthSlider.progress = 100
+            heightSlider.progress = 100
+        }
+        addText(body, "100% 为 Alpha1 的推荐宽度/高度上限；缩小后仍按最新句真实字体宽度自适应，且受屏幕安全区约束。", 13, 2)
+
+        val opacity = slider("不透明度", "%", OverlaySettings.MIN_OPACITY, OverlaySettings.MAX_OPACITY, saved.opacity) {}
         addText(body, "字幕位置", 14, 6, ink, true)
         val position = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         listOf("顶部", "居中", "底部").forEachIndexed { index, name ->
@@ -676,22 +991,128 @@ class MainActivity : Activity() {
         addView(body, movement, 2)
         addText(body, "长按字幕条：长按成立后即可拖动。悬浮按钮：首次固定，点移动键可在移动与固定间切换；两种方式都有独立放大键。", 13, 2)
         val translated = Switch(this).apply {
-            text = "同时显示可用译文"
+            text = "新会话默认显示译文"
             setTextColor(ink)
             isChecked = saved.showTranslation
             minHeight = dp(48)
         }
         addView(body, translated, 6)
-        addText(body, "仅影响悬浮窗。要停止翻译，请在翻译设置中关闭。", 13, 2)
-        AlertDialog.Builder(this).setTitle("悬浮字幕样式").setView(ScrollView(this).apply { addView(body) })
-            .setNegativeButton("取消", null).setPositiveButton("保存") { _, _ ->
-                val selected = position.indexOfChild(position.findViewById<View>(position.checkedRadioButtonId))
-                val selectedMove = movement.indexOfChild(movement.findViewById<View>(movement.checkedRadioButtonId))
-                    .coerceIn(OverlaySettings.DIRECT, OverlaySettings.BUTTON)
-                saved.copy(fontSp = font.progress, position = selected, opacity = opacity.progress,
-                    showTranslation = translated.isChecked, moveMode = selectedMove).saveStyle(this)
-                refreshOptions()
-            }.show()
+        addText(body, "运行时可在首页或放大后的浮窗标题切换显示；隐藏不改翻译、授权或已完成译文。", 13, 2)
+
+        // Material You 主题角色：API31+ 默认读取系统动态色；旧版/品牌模式使用静态回退。
+        addText(body, "主题与材质", 16, 14, accent, true)
+        val theme = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf("系统动态色（API 31+；旧版回退品牌色）" to 0, "品牌浅色" to 1, "品牌深色" to 2).forEach { (name, mode) ->
+            val choice = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = name
+                setTextColor(ink)
+                minHeight = dp(48)
+                buttonTintList = ColorStateList.valueOf(accent)
+                setOnCheckedChangeListener { _, checked -> if (checked) { themeMode = mode; refreshPreview() } }
+            }
+            theme.addView(choice, RadioGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            if (mode == themeMode) theme.check(choice.id)
+        }
+        addView(body, theme, 2)
+        val glassSwitch = Switch(this).apply {
+            text = "轻量 Liquid Glass 预设（半透明渐变 + 细描边，无真实模糊）"
+            setTextColor(ink)
+            isChecked = glass
+            minHeight = dp(48)
+            setOnCheckedChangeListener { _, checked -> glass = checked; refreshPreview() }
+        }
+        addView(body, glassSwitch, 6)
+
+        addText(body, "短间隔断句灵敏度（仅影响下一次开始的会话）", 16, 14, accent, true)
+        val boundary = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf(
+            "保守 · 与 Alpha1 相同（约 0.98 秒）" to 0,
+            "均衡 · 实验（约 0.64 秒）" to 1,
+            "灵敏 · 实验（约 0.50 秒）" to 2
+        ).forEach { (name, profile) ->
+            val choice = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = name
+                setTextColor(ink)
+                minHeight = dp(48)
+                buttonTintList = ColorStateList.valueOf(accent)
+            }
+            boundary.addView(choice, RadioGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            if (profile == boundaryProfile) boundary.check(choice.id)
+        }
+        addView(body, boundary, 2)
+        addText(body, "只调整 Silero VAD 的尾部静音与 VAD 结束后的等待；不改 ASR/翻译模型，也不按字符数拆句。实验档位未经过真实音频盲测，可能增加句内切分。", 13, 2)
+
+        val checkedIndex: (RadioGroup, Int) -> Int = { group, max ->
+            group.indexOfChild(group.findViewById(group.checkedRadioButtonId)).coerceIn(0, max)
+        }
+
+        readVisual = visual@{
+            val sourceColor = OverlayStyleRules.parseHexColor(sourceHex.text.toString())
+            if (sourceColor == null) {
+                localMessage = "原文颜色格式应为 #RRGGBB。"
+                render()
+                return@visual null
+            }
+            val targetColor = OverlayStyleRules.parseHexColor(translationHex.text.toString())
+            if (targetColor == null) {
+                localMessage = "译文颜色格式应为 #RRGGBB。"
+                render()
+                return@visual null
+            }
+            themeMode = checkedIndex(theme, 2)
+            boundaryProfile = checkedIndex(boundary, 2)
+            OverlayStyleRules.normalize(
+                OverlayVisualStyle(
+                    widthPercent = widthSlider.progress,
+                    heightPercent = heightSlider.progress,
+                    source = sourceStyle.copy(fontSp = sourceFont.progress, colorArgb = sourceColor),
+                    translation = translationStyle.copy(fontSp = translationFont.progress, colorArgb = targetColor),
+                    themeMode = themeMode,
+                    glass = glassSwitch.isChecked,
+                    boundaryProfile = boundaryProfile
+                )
+            )
+        }
+
+        saveAndDismiss = save@{ visual ->
+            val next = saved.copy(
+                position = checkedIndex(position, 2),
+                opacity = opacity.progress,
+                showTranslation = translated.isChecked,
+                moveMode = checkedIndex(movement, 1),
+                visual = visual
+            )
+            next.saveStyle(this)
+            if (saved.visual.source.fontKey.isNotEmpty() && saved.visual.source.fontKey != visual.source.fontKey) {
+                OverlayFonts.remove(this, saved.visual.source.fontKey)
+            }
+            if (saved.visual.translation.fontKey.isNotEmpty() && saved.visual.translation.fontKey != visual.translation.fontKey) {
+                OverlayFonts.remove(this, saved.visual.translation.fontKey)
+            }
+            dialog?.dismiss()
+            refreshOptions()
+            next
+        }
+
+        refreshPreview()
+        sourceSwatches()
+        translationSwatches()
+        val builder = AlertDialog.Builder(this).setTitle("悬浮字幕样式")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", null)
+        val alert = builder.create()
+        dialog = alert
+        alert.setOnShowListener {
+            alert.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val visual = readVisual() ?: return@setOnClickListener
+                val next = saveAndDismiss(visual) ?: return@setOnClickListener
+                if (saved.visual.themeMode != next.visual.themeMode) recreate()
+            }
+        }
+        alert.show()
     }
 
     private fun render(state: CaptureService.Status = CaptureService.state()) {
@@ -701,7 +1122,21 @@ class MainActivity : Activity() {
         val captureOnly = recognition.phase == CaptureService.RecognitionPhase.CAPTURE_ONLY ||
             recognition.phase == CaptureService.RecognitionPhase.FALLBACK
         val captions = state.captions
-        val displayed = captions.finalEntry
+        val configuredMode = TranslationSettings.mode(this)
+        val shownMode = state.translationMode.takeIf { it in 0..2 } ?: configuredMode
+        val liveOpen = !state.captionRead.live.closed
+        val showTranslationNow = if (liveOpen) state.captionRead.live.showTranslation else OverlaySettings.read(this).showTranslation
+        if (captionTranslationToggle.isChecked != showTranslationNow) captionTranslationToggle.isChecked = showTranslationNow
+        // 运行时显隐只读取会话快照；翻译是否启用仍由 translationEnabled 单独决定。
+        val displayTranslations = liveOpen && captions.translationEnabled && showTranslationNow
+        // 同一帧只消费 Service.state() 已原子读取的 captionRead；P 与 V 只配对当前轮。
+        val home = CaptionDisplaySelector.home(state.captionRead.live, displayTranslations)
+        val homeCaptionLines = if (captionExpanded) Int.MAX_VALUE else 3
+        val homeEllipsis = if (captionExpanded) null else TextUtils.TruncateAt.END
+        for (view in listOf(partialCaption, partialTranslation, finalCaption, translationCaption)) {
+            view.maxLines = homeCaptionLines
+            view.ellipsize = homeEllipsis
+        }
         updateText(stateLabel, when {
             requestPending -> "等待授权"
             state.busy && !state.canStop -> "正在停止"
@@ -711,7 +1146,7 @@ class MainActivity : Activity() {
             !modelPresent -> "待导入模型"
             else -> "待机"
         })
-        val empty = captions.partial.isBlank() && displayed == null
+        val empty = home.partial == null && home.final == null
         placeholder.visibility = if (empty) View.VISIBLE else View.GONE
         updateText(placeholder, when {
             requestPending -> "请在系统提示中确认授权。"
@@ -722,14 +1157,24 @@ class MainActivity : Activity() {
             !modelPresent -> "导入中英识别模型后，就能开始看字幕。"
             else -> "点击开始字幕，再切换到播放器。"
         })
-        updateCaption(partialCaption, "实时", captions.partial)
-        updateCaption(finalCaption, if (captions.partial.isEmpty()) "原文" else "上句", displayed?.original.orEmpty())
-        val presentation = CaptionPresentation.translation(displayed, true)
+        updateCaption(partialCaption, "实时", home.partial?.original.orEmpty())
         updateCaption(
-            translationCaption,
-            if (presentation.preview) "译文预览" else "译文",
-            presentation.text.orEmpty()
+            partialTranslation, "实时译文预览",
+            home.partial?.takeIf { it.translation != null }?.translation.orEmpty()
         )
+        updateCaption(
+            finalCaption,
+            if (home.finalIsPrevious) "上句" else "原文",
+            home.final?.original.orEmpty()
+        )
+        val finalLine = home.final
+        val translationLabel = when {
+            home.finalIsPrevious && finalLine?.preview == true -> "上句译文预览"
+            home.finalIsPrevious -> "上句译文"
+            finalLine?.preview == true -> "译文预览"
+            else -> "译文"
+        }
+        updateCaption(translationCaption, translationLabel, finalLine?.translation.orEmpty())
         updateOptional(status, when {
             requestPending -> ""
             state.recording && captureOnly -> if (empty) state.detail else recognition.detail
@@ -763,6 +1208,25 @@ class MainActivity : Activity() {
         importModel.available(canConfigure)
         modelCenter.available(canConfigure)
         translationSettings.available(canConfigure)
+        // 首页三选一：停止/空闲时可选；录制或启动中的会话不热切换，只显示实际生效方式。
+        val modeButtons = listOf(modeOriginal, modeLocal, modeCloud)
+        for ((index, button) in modeButtons.withIndex()) {
+            val selected = index == shownMode
+            button.isSelected = selected
+            button.background = buttonBackground(if (selected) accent else tint)
+            button.setTextColor(if (selected) onAccent else onTint)
+            button.available(canConfigure)
+        }
+        updateText(modeNote, when {
+            state.busy || state.recording ->
+                "当前会话：${modeName(shownMode)}（翻译方式运行中不改；译文显示可在上方即时切换）"
+            shownMode == 0 ->
+                "仅原文：保留本地识别、可选句末精修与历史回看；不加载翻译模型、不发翻译请求。"
+            shownMode == 2 ->
+                "云端翻译：仅使用已确认保存的授权；切出云端会撤销授权，切回需重新确认。"
+            else ->
+                "本地翻译：使用端侧翻译模型，缺失时保留原文；云端预译仍需单独授权。"
+        })
         overlayStyle.available(canConfigure)
         overlaySwitch.available(canStart || (state.recording && !captureOnly && overlayReady))
         notificationSettings.available(canStart)
@@ -817,11 +1281,12 @@ class MainActivity : Activity() {
     }
 
     private fun buttonBackground(fill: Int) = RippleDrawable(
-        ColorStateList.valueOf(if (fill == tint) 0x18000000 else 0x44FFFFFF), rounded(fill), null)
+        ColorStateList.valueOf(if (fill == tint) palette.onSecondaryContainer and 0x33000000 else palette.onPrimary and 0x44000000),
+        rounded(fill), null)
 
     private fun section(panel: LinearLayout, top: Int) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(Color.WHITE)
+        background = rounded(cardColor)
         setPadding(dp(16), dp(14), dp(16), dp(16))
         addView(panel, this, top)
     }
@@ -833,7 +1298,7 @@ class MainActivity : Activity() {
     }
 
     private fun divider(panel: LinearLayout) {
-        panel.addView(View(this).apply { setBackgroundColor(Color.rgb(225, 234, 231)) },
+        panel.addView(View(this).apply { setBackgroundColor(OverlayStyleRules.mix(cardColor, outlineColor, 0.55)) },
             LinearLayout.LayoutParams(MATCH_PARENT, dp(1)).apply { topMargin = dp(13) })
     }
 
@@ -864,7 +1329,7 @@ class MainActivity : Activity() {
             background = buttonBackground(tint)
             stateListAnimator = null
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            setTextColor(accent)
+            setTextColor(onTint)
             setOnClickListener { onClick() }
             addView(panel, this, top)
         }

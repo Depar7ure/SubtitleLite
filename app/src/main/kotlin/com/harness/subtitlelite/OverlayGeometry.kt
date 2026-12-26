@@ -1,6 +1,5 @@
 package com.harness.subtitlelite
 
-import kotlin.math.abs
 import kotlin.math.roundToLong
 
 internal data class ScreenRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
@@ -24,7 +23,10 @@ internal data class ScreenRect(val left: Int, val top: Int, val right: Int, val 
 /** 安全矩形内的归一化中心，旋转后按新安全范围重算。 */
 internal data class OverlayAnchor(val x: Double, val y: Double)
 
-internal enum class ButtonKind { MOVE, EXPAND }
+internal enum class ButtonKind { MOVE, EXPAND, RETURN_LIVE, READ_STATUS }
+
+/** 每个独立窗口的实际占用宽高（可点击键含至少 48dp 触区；只读状态块按实际视觉大小）。 */
+internal data class ControlSpec(val kind: ButtonKind, val width: Int, val height: Int)
 
 internal data class ButtonSlot(val kind: ButtonKind, val rect: ScreenRect)
 
@@ -45,8 +47,8 @@ internal data class DisplayGeometry(val bounds: ScreenRect, val safe: ScreenRect
 }
 
 /**
- * 只做像素坐标计算，不访问 Android 类：屏幕左上为原点，几何范围由调用方从系统
- * 显示器边界和插入量读出；窗口布局偏移在窗口层用同一几何原点换算，避免重复扣边距。
+ * 只做像素坐标计算，不访问 Android 类。先按锚点固定字幕矩形（仅受安全区限幅），
+ * 再为每个控件按其实际宽高选位；控件数量、未读数或状态文字变化都不移动/缩放主窗。
  */
 internal object OverlayGeometry {
     /** round(2H/5)，四舍五入到最近整数像素。 */
@@ -106,10 +108,7 @@ internal object OverlayGeometry {
     fun anchorFromRect(rect: ScreenRect, safe: ScreenRect): OverlayAnchor =
         anchorFromCenter(rect.centerX, rect.centerY, safe)
 
-    /**
-     * 按锚点与测量尺寸算出主窗和每个独立圆键的屏幕矩形。
-     * 静默入口仍用同一锚点与假设的收起尺寸算出唯一放大键的位置，但界面不挂载主窗。
-     */
+    /** 兼容等宽方形按键的旧调用；实际窗口层应使用下面的可变宽高 `layoutControls`。 */
     fun layout(
         display: DisplayGeometry,
         anchor: OverlayAnchor,
@@ -118,85 +117,123 @@ internal object OverlayGeometry {
         buttonKinds: List<ButtonKind>,
         buttonTouchPx: Int,
         gapPx: Int
+    ): OverlayFrame = layoutControls(
+        display, anchor, captionWidth, captionHeight,
+        buttonKinds.map { ControlSpec(it, buttonTouchPx, buttonTouchPx) }, gapPx
+    )
+
+    /**
+     * 单个控件排优先放在上部窗下方、下部窗上方；空间不足换边、外部换行/分列。
+     * 仍放不下时按 READ_STATUS → MOVE → RETURN_LIVE 顺序降级（优先保留回到实时/放大），
+     * 返回的所有 slot 都保证在安全区内且与主窗不相交；被降级时 `controlsFit=false`。
+     */
+    fun layoutControls(
+        display: DisplayGeometry,
+        anchor: OverlayAnchor,
+        captionWidth: Int,
+        captionHeight: Int,
+        controls: List<ControlSpec>,
+        gapPx: Int
     ): OverlayFrame {
         val safe = display.safe
+        val gap = gapPx.coerceAtLeast(0)
         val width = captionWidth.coerceIn(0, safe.width)
         val height = captionHeight.coerceIn(0, safe.height)
         val centerX = safe.left + anchor.x.coerceIn(0.0, 1.0) * safe.width
         val desiredTop = (safe.top + anchor.y.coerceIn(0.0, 1.0) * safe.height) - height / 2.0
         val left = (centerX - width / 2.0).roundToLong()
             .coerceIn(safe.left.toLong(), (safe.right - width).toLong()).toInt()
-        val hasButtons = buttonKinds.isNotEmpty()
-        val rowHeight = if (hasButtons) buttonTouchPx else 0
-        val rowWidth = if (hasButtons) buttonTouchPx * buttonKinds.size + gapPx * (buttonKinds.size - 1) else 0
-        val fit = rowWidth <= safe.width
-
-        var chosenTop = desiredTop.roundToLong()
-        var above = false
-        var controlsFit = fit
-        if (hasButtons) {
-            val upperMaxTop = floorDiv(2L * display.bounds.height + 6L * display.bounds.top - 3L * height - 1L, 6L)
-            val lowerMinTop = ceilDiv(2L * display.bounds.height + 6L * display.bounds.top - 3L * height, 6L)
-            val belowLo = safe.top.toLong()
-            val belowHi = minOf((safe.bottom - height - gapPx - rowHeight).toLong(), upperMaxTop)
-            val aboveLo = maxOf((safe.top + gapPx + rowHeight).toLong(), lowerMinTop)
-            val aboveHi = (safe.bottom - height).toLong()
-            data class Candidate(val top: Long, val above: Boolean, val distance: Double)
-            val candidates = mutableListOf<Candidate>()
-            if (belowLo <= belowHi) {
-                val top = desiredTop.roundToLong().coerceIn(belowLo, belowHi)
-                candidates += Candidate(top, false, abs(top + height / 2.0 - (safe.top + anchor.y.coerceIn(0.0, 1.0) * safe.height)))
-            }
-            if (aboveLo <= aboveHi) {
-                val top = desiredTop.roundToLong().coerceIn(aboveLo, aboveHi)
-                candidates += Candidate(top, true, abs(top + height / 2.0 - (safe.top + anchor.y.coerceIn(0.0, 1.0) * safe.height)))
-            }
-            if (candidates.isNotEmpty()) {
-                val best = candidates.minWithOrNull(compareBy<Candidate> { it.distance }.thenByDescending { it.above })
-                chosenTop = best!!.top
-                above = best.above
-            } else {
-                controlsFit = false
-                chosenTop = desiredTop.roundToLong().coerceIn(safe.top.toLong(), (safe.bottom - height).toLong())
-                above = upperZone(display, chosenTop.toInt(), height).not()
-            }
-        } else {
-            chosenTop = desiredTop.roundToLong().coerceIn(safe.top.toLong(), (safe.bottom - height).toLong())
-        }
-        val top = chosenTop.toInt()
+        val top = desiredTop.roundToLong()
+            .coerceIn(safe.top.toLong(), (safe.bottom - height).toLong()).toInt()
         val caption = ScreenRect(left, top, left + width, top + height)
         val upper = upperZone(display, top, height)
-        if (!hasButtons) {
+        if (controls.isEmpty()) {
             return OverlayFrame(caption, emptyList(), false, true, upper)
         }
-        val rowLeft: Int
-        if (rowWidth <= safe.width) {
-            rowLeft = caption.left.coerceIn(safe.left, safe.right - rowWidth)
-        } else {
-            rowLeft = safe.left
-            controlsFit = false
+        val normalized = controls.map {
+            ControlSpec(it.kind, it.width.coerceAtLeast(1), it.height.coerceAtLeast(1))
         }
-        val rowTop = if (above) caption.top - gapPx - rowHeight else caption.bottom + gapPx
-        val buttons = buttonKinds.mapIndexed { index, kind ->
-            val x = rowLeft + index * (buttonTouchPx + gapPx)
-            ButtonSlot(kind, ScreenRect(x, rowTop, x + buttonTouchPx, rowTop + rowHeight))
+        val degraded = normalized.toMutableList()
+        var dropped = false
+        val dropOrder = listOf(ButtonKind.READ_STATUS, ButtonKind.MOVE, ButtonKind.RETURN_LIVE)
+        while (true) {
+            place(degraded, gap, safe, caption, upper)?.let { layout ->
+                return OverlayFrame(caption, layout.slots, layout.above, !dropped, upper)
+            }
+            val removal = dropOrder.map { kind -> degraded.indexOfFirst { it.kind == kind } }
+                .firstOrNull { it >= 0 } ?: break
+            degraded.removeAt(removal)
+            dropped = true
+            if (degraded.isEmpty()) break
         }
-        if (buttons.any { it.rect.left < safe.left || it.rect.top < safe.top || it.rect.right > safe.right || it.rect.bottom > safe.bottom }) {
-            controlsFit = false
+        return OverlayFrame(caption, emptyList(), false, false, upper)
+    }
+
+    private data class PlaceResult(val slots: List<ButtonSlot>, val above: Boolean)
+
+    private fun place(
+        controls: List<ControlSpec>,
+        gap: Int,
+        safe: ScreenRect,
+        caption: ScreenRect,
+        upper: Boolean
+    ): PlaceResult? {
+        if (controls.isEmpty()) return PlaceResult(emptyList(), false)
+        if (controls.any { it.width > safe.width || it.height > safe.height }) return null
+        // 先按自然顺序贪心装入各行；一行放不下才换行/分列，任何单个控件都不拆开。
+        data class Row(val items: List<ControlSpec>, val width: Int, val height: Int)
+        val rows = mutableListOf<Row>()
+        var current = mutableListOf<ControlSpec>()
+        var rowWidth = 0
+        var rowHeight = 0
+        for (control in controls) {
+            val extra = if (current.isEmpty()) control.width else gap + control.width
+            if (current.isNotEmpty() && rowWidth + extra > safe.width) {
+                rows += Row(current, rowWidth, rowHeight)
+                current = mutableListOf()
+                rowWidth = 0
+                rowHeight = 0
+            }
+            current += control
+            rowWidth += if (current.size == 1) control.width else gap + control.width
+            rowHeight = maxOf(rowHeight, control.height)
         }
-        if (buttons.any { it.rect.intersects(caption) }) controlsFit = false
-        return OverlayFrame(caption, buttons, above, controlsFit, upper)
+        if (current.isNotEmpty()) rows += Row(current, rowWidth, rowHeight)
+        if (rows.any { it.width > safe.width }) return null
+        val totalHeight = rows.sumOf { it.height } + gap * (rows.size - 1)
+        val spaceAbove = caption.top - safe.top - gap
+        val spaceBelow = safe.bottom - caption.bottom - gap
+        val primaryAbove = !upper
+        val above = when {
+            primaryAbove && totalHeight <= spaceAbove -> true
+            !primaryAbove && totalHeight <= spaceBelow -> false
+            totalHeight <= spaceAbove -> true
+            totalHeight <= spaceBelow -> false
+            else -> return null
+        }
+        if (totalHeight > (if (above) spaceAbove else spaceBelow)) return null
+        val slots = ArrayList<ButtonSlot>(controls.size)
+        var cursorY = if (above) caption.top - gap else caption.bottom + gap
+        for (index in rows.indices) {
+            val row = rows[index]
+            val rowTop = if (above) cursorY - row.height else cursorY
+            val rowLeft = caption.left.coerceIn(safe.left, safe.right - row.width)
+            var x = rowLeft
+            for (control in row.items) {
+                val y = rowTop + (row.height - control.height) / 2
+                val rect = ScreenRect(x, y, x + control.width, y + control.height)
+                if (rect.left < safe.left || rect.top < safe.top ||
+                    rect.right > safe.right || rect.bottom > safe.bottom || rect.intersects(caption)
+                ) return null
+                slots += ButtonSlot(control.kind, rect)
+                x += control.width + gap
+            }
+            cursorY = if (above) rowTop - gap else rowTop + row.height + gap
+        }
+        if (slots.any { it.rect.intersects(caption) }) return null
+        return PlaceResult(slots, above)
     }
 
     private fun upperZone(display: DisplayGeometry, top: Int, height: Int): Boolean =
         3L * (2L * top + height - 2L * display.bounds.top) < 2L * display.bounds.height
-
-    private fun floorDiv(value: Long, divisor: Long): Long {
-        var quotient = value / divisor
-        val remainder = value % divisor
-        if (remainder != 0L && ((remainder < 0) != (divisor < 0))) quotient--
-        return quotient
-    }
-
-    private fun ceilDiv(value: Long, divisor: Long): Long = -floorDiv(-value, divisor)
 }

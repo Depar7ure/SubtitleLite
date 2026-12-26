@@ -83,21 +83,25 @@ internal object ExtraModels {
 class ModelCenterActivity:Activity() {
     private lateinit var panel:LinearLayout
     private lateinit var status:TextView
+    private lateinit var palette: ThemeRoles
     private val buttons = mutableListOf<Button>()
     private var picking = false
     private fun dp(x:Int) = (x * resources.displayMetrics.density).toInt()
     private fun label(s:String, size:Int = 15, bold:Boolean = false) = TextView(this).apply {
-        text=s; textSize=size.toFloat(); setTextColor(Color.parseColor(if(bold) "#152E30" else "#506566"))
+        text=s; textSize=size.toFloat(); setTextColor(if(bold) palette.onSurface else palette.onSurfaceVariant)
         if(bold) setTypeface(null,Typeface.BOLD)
         setPadding(0,dp(if(bold) 18 else 6),0,dp(5)); panel.addView(this,-1,-2)
     }
     private fun button(s:String, action:()->Unit) = Button(this).apply {
-        text=s; isAllCaps=false; setTextColor(Color.WHITE); backgroundTintList=android.content.res.ColorStateList.valueOf(Color.parseColor("#11675D"))
+        text=s; isAllCaps=false; setTextColor(palette.onPrimary); backgroundTintList=android.content.res.ColorStateList.valueOf(palette.primary)
         setOnClickListener { action() }; buttons.add(this); panel.addView(this,-1,-2)
     }
     override fun onCreate(state:Bundle?) {
+        val initial = AppTheme.roles(this)
+        setTheme(if (initial.isDark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(state)
-        val scroll=ScrollView(this).apply { setBackgroundColor(Color.parseColor("#F3F7F6")) }
+        palette = AppTheme.roles(this)
+        val scroll=ScrollView(this).apply { setBackgroundColor(palette.surface) }
         panel=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL; setPadding(dp(22),dp(18),dp(22),dp(32))}
         scroll.addView(panel)
         if(Build.VERSION.SDK_INT>=30) scroll.setOnApplyWindowInsetsListener { v, i ->

@@ -45,20 +45,23 @@ internal class CompactCaptionView(context: Context) : View(context) {
     private val state = CompactViewportState(1f, dp(12))
     private val scroller = OverScroller(context)
     private var items: List<CompactCaptionItem> = emptyList()
-    private var fontMetricsHeight = 0f
+    private var sourceMetricsHeight = 0f
+    private var targetMetricsHeight = 0f
     private var contentHeight = 0
     private var wrappedSource: StaticLayout? = null
     private var wrappedTarget: StaticLayout? = null
     private var isWrapped = false
     private var adaptiveItems: List<CompactCaptionItem>? = null
-    private var adaptiveFontSp = -1
+    private var adaptiveSource: CaptionTextStyle? = null
+    private var adaptiveTranslation: CaptionTextStyle? = null
     private var adaptiveShowTranslation = false
     private var adaptiveMaxWidth = -1
     private var adaptiveMaxHeight = -1
     private var adaptiveMinHeight = -1
     private var adaptiveMinWidth = -1
     private var adaptiveResult: AdaptiveCaptionViewport? = null
-    private var lastFontSp = -1
+    private var lastSource: CaptionTextStyle? = null
+    private var lastTranslation: CaptionTextStyle? = null
     private var lastShowTranslation = false
     var onReadingChanged: ((Boolean) -> Unit)? = null
     var onReturnedLive: (() -> Unit)? = null
@@ -74,19 +77,35 @@ internal class CompactCaptionView(context: Context) : View(context) {
 
     val following: Boolean get() = state.following
 
-    fun bind(items: List<CompactCaptionItem>, fontSp: Number, showTranslation: Boolean) {
-        if (this.items == items && lastFontSp == fontSp.toInt() &&
+    fun bind(
+        items: List<CompactCaptionItem>,
+        source: CaptionTextStyle,
+        translation: CaptionTextStyle,
+        sourceTypeface: Typeface,
+        translationTypeface: Typeface,
+        showTranslation: Boolean
+    ) {
+        if (this.items == items && lastSource == source && lastTranslation == translation &&
             lastShowTranslation == showTranslation && width > 0) return
         this.items = items
         adaptiveItems = null
         adaptiveResult = null
-        lastFontSp = fontSp.toInt()
+        lastSource = source
+        lastTranslation = translation
         lastShowTranslation = showTranslation
         sourcePaint.textSize = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_SP, fontSp.toFloat(), resources.displayMetrics
+            TypedValue.COMPLEX_UNIT_SP, source.fontSp.toFloat(), resources.displayMetrics
         )
-        targetPaint.textSize = sourcePaint.textSize
-        draftPaint.textSize = sourcePaint.textSize
+        targetPaint.textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, translation.fontSp.toFloat(), resources.displayMetrics
+        )
+        draftPaint.textSize = targetPaint.textSize
+        sourcePaint.color = source.colorArgb
+        targetPaint.color = translation.colorArgb
+        draftPaint.color = translation.colorArgb
+        sourcePaint.typeface = sourceTypeface
+        targetPaint.typeface = translationTypeface
+        draftPaint.typeface = Typeface.create(translationTypeface, Typeface.ITALIC)
         val available = (width - paddingLeft - paddingRight).coerceAtLeast(1).toFloat()
         state.resize(available)
         val measured = items.map { item ->
@@ -99,13 +118,21 @@ internal class CompactCaptionView(context: Context) : View(context) {
         }
         state.update(measured)
         val fm = sourcePaint.fontMetrics
-        fontMetricsHeight = fm.descent - fm.ascent
-        val desiredHeight = (fontMetricsHeight * 2f + dp(8) + paddingTop + paddingBottom).roundToInt()
-        contentHeight = desiredHeight
-        if (minimumHeight != desiredHeight) minimumHeight = desiredHeight
+        sourceMetricsHeight = fm.descent - fm.ascent
+        val tm = targetPaint.fontMetrics
+        targetMetricsHeight = tm.descent - tm.ascent
+        // 纯原文只占一行字体度量，不为不存在/被隐藏的译文行留空白或等待提示。
+        val desiredHeight = (sourceMetricsHeight + if (showTranslation) targetMetricsHeight + dp(3) else 0f) +
+            dp(8) + paddingTop + paddingBottom
+        val measuredHeight = desiredHeight.roundToInt()
+        contentHeight = measuredHeight
+        if (minimumHeight != measuredHeight) minimumHeight = measuredHeight
         contentDescription = if (items.isEmpty()) "连续字幕" else buildString {
             append("连续字幕：")
-            items.lastOrNull()?.let { append(it.source); it.translation?.let { value -> append("，译文 "); append(value) } }
+            items.lastOrNull()?.let {
+                append(it.source)
+                if (showTranslation) it.translation?.let { value -> append("，译文 "); append(value) }
+            }
         }
         invalidate()
     }
@@ -165,7 +192,8 @@ internal class CompactCaptionView(context: Context) : View(context) {
         val maxW = maxViewportWidth.coerceAtLeast(1)
         val maxH = maxViewportHeight.coerceAtLeast(1)
         if (adaptiveResult != null && adaptiveItems == items &&
-            adaptiveFontSp == lastFontSp && adaptiveShowTranslation == lastShowTranslation &&
+            adaptiveSource == lastSource && adaptiveTranslation == lastTranslation &&
+            adaptiveShowTranslation == lastShowTranslation &&
             adaptiveMaxWidth == maxW && adaptiveMaxHeight == maxH &&
             adaptiveMinHeight == minViewportHeight && adaptiveMinWidth == minViewportWidth
         ) return adaptiveResult!!
@@ -197,14 +225,16 @@ internal class CompactCaptionView(context: Context) : View(context) {
             wrappedSource = null
             wrappedTarget = null
             isWrapped = false
-            val fallbackHeight = (fontMetricsHeight * 2f + dp(8) +
+            val fallbackHeight = (sourceMetricsHeight +
+                (if (lastShowTranslation) targetMetricsHeight + dp(3) else 0f) + dp(8) +
                 paddingTop + paddingBottom).roundToInt().coerceIn(minH, maxH)
             contentHeight = fallbackHeight
             AdaptiveCaptionViewport(maxW, fallbackHeight, wrapped = false)
         }
         if (minimumHeight != contentHeight) minimumHeight = contentHeight
         adaptiveItems = items
-        adaptiveFontSp = lastFontSp
+        adaptiveSource = lastSource
+        adaptiveTranslation = lastTranslation
         adaptiveShowTranslation = lastShowTranslation
         adaptiveMaxWidth = maxW
         adaptiveMaxHeight = maxH
@@ -313,12 +343,12 @@ internal class CompactCaptionView(context: Context) : View(context) {
             return
         }
         val firstBaseline = paddingTop - sourcePaint.fontMetrics.ascent
-        val secondBaseline = firstBaseline + fontMetricsHeight + dp(3)
+        val secondBaseline = paddingTop + sourceMetricsHeight + dp(3) - targetPaint.fontMetrics.ascent
         for (placement in state.placements()) {
             val item = items.getOrNull(placement.index) ?: continue
             val left = paddingLeft.toFloat()
             canvas.drawText(item.source, left + placement.sourceX, firstBaseline, sourcePaint)
-            if (!item.translation.isNullOrBlank()) {
+            if (lastShowTranslation && !item.translation.isNullOrBlank()) {
                 val paint = if (item.draft) draftPaint else targetPaint
                 canvas.drawText(item.translation, left + placement.targetX, secondBaseline, paint)
                 if (item.draft) {

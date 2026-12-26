@@ -73,7 +73,9 @@ unsafe extern "C" fn subtitle_capture_enable_asr(
     handle: *mut Session,
     path: *const c_char,
     mode: i32,
+    source: i32,
     target: i32,
+    profile: i32,
     local: u8,
     refine: u8,
     allow_cloud_draft: u8,
@@ -90,7 +92,11 @@ unsafe extern "C" fn subtitle_capture_enable_asr(
     if session.asr.is_some() {
         return 0;
     }
-    if !(0..=2).contains(&mode) || !(0..=2).contains(&target) {
+    if !(0..=2).contains(&mode)
+        || !(0..=5).contains(&source)
+        || !(0..=5).contains(&target)
+        || !(0..=2).contains(&profile)
+    {
         return 0;
     }
     let dir = std::path::Path::new(path);
@@ -102,9 +108,11 @@ unsafe extern "C" fn subtitle_capture_enable_asr(
         Config {
             mode: mode as u8,
             target: target as u8,
+            source: source as u8,
             local: (local != 0).then(|| root.join("mt-plamo/model.gguf")),
             refine: (refine != 0).then(|| root.join("final-sense")),
             allow_cloud_draft: allow_cloud_draft != 0,
+            boundary: profile as u8,
         },
     );
     if session.asr.is_some() {

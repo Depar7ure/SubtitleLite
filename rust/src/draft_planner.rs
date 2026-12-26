@@ -10,6 +10,10 @@ pub struct DraftConfig {
     pub max_source_tokens: usize,
     pub max_pending_segments: usize,
     pub max_in_flight: usize,
+    /// 预译请求的在途上限；候选调度期限 `deadline_ms` 不是请求超时。
+    pub max_in_flight_ms: u64,
+    /// 失败后的受控重试间隔；稳定失败两次后跳过该前缀直到原文继续增长。
+    pub retry_backoff_ms: u64,
 }
 
 impl Default for DraftConfig {
@@ -23,6 +27,8 @@ impl Default for DraftConfig {
             max_source_tokens: 32,
             max_pending_segments: 4,
             max_in_flight: 1,
+            max_in_flight_ms: 5_000,
+            retry_backoff_ms: 250,
         }
     }
 }
@@ -41,6 +47,8 @@ pub struct DraftRequest {
     pub first_seen_ms: u64,
     pub ready_ms: u64,
     pub deadline_ms: u64,
+    /// 派发后的请求级截止；0 表示尚未派发。
+    pub in_flight_deadline_ms: u64,
     pub final_seq: Option<u64>,
     pub(crate) epoch: u64,
 }
@@ -82,12 +90,18 @@ struct Utterance {
     next_start: usize,
     /// 当前窗口已派发过请求的最大源字节；允许旧前缀结果先显示，再被新前缀覆盖。
     covered_end: usize,
+    /// 已收到完整成功结果的覆盖终点；失败只能回退到这里，不能把失败前缀当作已覆盖。
+    confirmed_end: usize,
     /// 改文回滚时递增；旧代次的在途结果不得进入新窗口。
     epoch: u64,
     pending: Option<DraftRequest>,
     in_flight: Vec<DraftRequest>,
     translations: BTreeMap<usize, String>,
     next_span: u64,
+    failed_end: usize,
+    failed_revision: u64,
+    failures: u8,
+    retry_after_ms: u64,
     finished: bool,
 }
 
@@ -110,13 +124,19 @@ impl DraftPlanner {
         }
     }
 
-    /// 第一次非空 P 分配 utteranceId；后续同一识别段保持编号，只增加 revision。
+    /// 第一次非空 P 分配 utteranceId；只有尚未 F 的临时段可继续追加。
+    /// 已 F 的段即使原文完全相同也不再复用，新 P 总是新的独立段。
     pub fn partial(&mut self, text: &str, now_ms: u64) -> Option<(u64, u64)> {
         if text.trim().is_empty() {
             return None;
         }
-        if let Some((id, u)) = self.utterances.iter_mut().rev().find(|(_, u)| !u.finished) {
-            if u.final_seq.is_none() && u.text != text {
+        if let Some((id, u)) = self
+            .utterances
+            .iter_mut()
+            .rev()
+            .find(|(_, u)| !u.finished && u.final_seq.is_none())
+        {
+            if u.text != text {
                 update_revision(*id, u, text, now_ms);
                 return Some((*id, u.revision));
             }
@@ -132,7 +152,8 @@ impl DraftPlanner {
         Some((id, 1))
     }
 
-    /// F 也分配编号；若前面的 P 已匹配，则把它移交到同一段，不另造一句。
+    /// 同一识别流当前唯一未定稿临时段由紧随其后的 F 接管，不按文本相似度猜段；
+    /// 原文可能被端点解码大幅改写，只要尚未 F 就属于同一流。没有临时段则直接新建。
     pub fn finalize(&mut self, seq: u64, text: &str, now_ms: u64) -> Option<(u64, u64)> {
         if text.trim().is_empty() {
             return None;
@@ -141,11 +162,7 @@ impl DraftPlanner {
             .utterances
             .iter_mut()
             .rev()
-            .find(|(_, u)| !u.finished && u.final_seq.is_none())
-            .filter(|(_, u)| {
-                u.text == text
-                    || common_chars(&u.text, text) >= text.chars().count().saturating_sub(2)
-            });
+            .find(|(_, u)| !u.finished && u.final_seq.is_none());
         if let Some((id, u)) = candidate {
             if u.text != text {
                 update_revision(*id, u, text, now_ms);
@@ -162,6 +179,20 @@ impl DraftPlanner {
         u.final_text = text.to_owned();
         self.utterances.insert(id, u);
         Some((id, 1))
+    }
+
+    /// 识别端点已经重置（包括空结果、异常取消）：退役当前临时段及其在途请求，
+    /// 旧回调因找不到 utterance 而被拒绝，下一轮非空 P 必得新编号。
+    pub fn endpoint_reset(&mut self) {
+        let retire = self
+            .utterances
+            .iter()
+            .rev()
+            .find(|(_, u)| !u.finished && u.final_seq.is_none())
+            .map(|(id, _)| *id);
+        if let Some(id) = retire {
+            self.utterances.remove(&id);
+        }
     }
 
     /// 把最近空闲的临时段映射到正式 seq；返回值已经由 finalize 记录。
@@ -187,9 +218,20 @@ impl DraftPlanner {
             if let Some(req) = &u.pending {
                 let at = req.ready_ms.max(now_ms);
                 next = Some(next.map_or(at, |old| old.min(at)));
-            } else if let Some((_, ready_ms)) = candidate_ready_for(u, now_ms, self.config) {
-                let ready = ready_ms.max(now_ms);
-                next = Some(next.map_or(ready, |old| old.min(ready)));
+            } else if let Some((ready_units, ready_ms)) = candidate_ready_for(u, now_ms, self.config) {
+                let bounded = bounded_end(&u.text, u.next_start, ready_units, self.config.max_source_tokens)
+                    .max(u.next_start);
+                let candidate_end = if bounded > u.next_start { bounded } else { ready_units };
+                if candidate_end <= u.failed_end && u.revision == u.failed_revision {
+                    if u.failures >= 2 {
+                        continue;
+                    }
+                    let at = u.retry_after_ms.max(now_ms);
+                    next = Some(next.map_or(at, |old| old.min(at)));
+                } else {
+                    let ready = ready_ms.max(now_ms);
+                    next = Some(next.map_or(ready, |old| old.min(ready)));
+                }
             }
         }
         next
@@ -215,6 +257,8 @@ impl DraftPlanner {
             if u.finished {
                 continue;
             }
+            // 恰好已覆盖满一个短窗且后文继续到来时，先推进到下一窗，避免重复派发同一首窗。
+            advance_saturated_window(u, self.config.max_source_tokens);
             if u.pending.is_none()
                 && let Some(request) = make_request(self.config, self.next_request, u, now_ms)
             {
@@ -231,8 +275,10 @@ impl DraftPlanner {
             if now_ms < req.ready_ms {
                 continue;
             }
-            let request = u.pending.take().expect("pending checked above");
+            let mut request = u.pending.take().expect("pending checked above");
             u.covered_end = request.end_byte.max(u.covered_end);
+            request.in_flight_deadline_ms =
+                now_ms.saturating_add(self.config.max_in_flight_ms.max(1));
             u.in_flight.push(request.clone());
             // 超过短窗后，大段无停顿语音可从前一窗终点继续；旧结果仍按 start 独立累积。
             advance_saturated_window(u, self.config.max_source_tokens);
@@ -266,11 +312,23 @@ impl DraftPlanner {
     }
 
     /// 完成请求并返回累计译文；旧 revision、已改写/已结束的请求永远不能复活。
+    #[allow(dead_code)]
     pub fn complete(
         &mut self,
         request_id: u64,
         text: &str,
         complete: bool,
+    ) -> Option<DraftTranslation> {
+        self.complete_at(request_id, text, complete, 0)
+    }
+
+    /// 带调用方单调时钟的完成入口；空结束包按失败处理并进入受控重试退避。
+    pub fn complete_at(
+        &mut self,
+        request_id: u64,
+        text: &str,
+        complete: bool,
+        now_ms: u64,
     ) -> Option<DraftTranslation> {
         let (id, idx) = self.utterances.iter().find_map(|(id, u)| {
             u.in_flight
@@ -290,7 +348,8 @@ impl DraftPlanner {
         let partial = text.trim();
         if complete && partial.is_empty() {
             // 空结束包是失败终态，必须释放槽位，不能永久占住后续预译。
-            u.in_flight.remove(idx);
+            let req = u.in_flight.remove(idx);
+            mark_failed(u, &req, now_ms, self.config.retry_backoff_ms);
             return None;
         }
         if partial.is_empty() {
@@ -298,23 +357,19 @@ impl DraftPlanner {
         }
         let cumulative = if complete {
             u.in_flight.remove(idx);
+            if req.end_byte >= u.failed_end {
+                u.failures = 0;
+                u.failed_end = 0;
+                u.failed_revision = u64::MAX;
+            }
             u.translations.insert(req.start_byte, partial.to_owned());
-            u.translations
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("")
+            u.confirmed_end = u.confirmed_end.max(req.end_byte);
+            join_translations(&u.translations)
         } else {
             // SSE 首批 token 到达就返回累计预览；仍在途，不能被当作完整结果。
-            let mut joined = u
-                .translations
-                .iter()
-                .filter(|(start, _)| **start != req.start_byte)
-                .map(|(_, text)| text.clone())
-                .collect::<Vec<_>>()
-                .join("");
-            joined.push_str(partial);
-            joined
+            let mut staged = u.translations.clone();
+            staged.insert(req.start_byte, partial.to_owned());
+            join_translations(&staged)
         };
         Some(DraftTranslation {
             request_id,
@@ -329,6 +384,53 @@ impl DraftPlanner {
             complete,
             final_seq: req.final_seq,
             first_seen_ms: req.first_seen_ms,
+        })
+    }
+
+    /// 派发后任何失败（本地打开失败、空输出、推理异常）都必须调用，恰好释放一次槽位。
+    pub fn fail(&mut self, request_id: u64, now_ms: u64) -> bool {
+        let Some((id, idx)) = self.locate_request(request_id) else {
+            return false;
+        };
+        let u = self
+            .utterances
+            .get_mut(&id)
+            .expect("located utterance still exists");
+        let req = u.in_flight.remove(idx);
+        mark_failed(u, &req, now_ms, self.config.retry_backoff_ms);
+        true
+    }
+
+    /// 请求级超时：移除全部已过派发截止的在途请求，返回给调用方取消真实传输/清理。
+    pub fn expire(&mut self, now_ms: u64) -> Vec<DraftRequest> {
+        let mut expired = Vec::new();
+        let backoff = self.config.retry_backoff_ms;
+        for u in self.utterances.values_mut() {
+            let mut index = 0;
+            while index < u.in_flight.len() {
+                if u.in_flight[index].in_flight_deadline_ms <= now_ms {
+                    let req = u.in_flight.remove(index);
+                    mark_failed(u, &req, now_ms, backoff);
+                    expired.push(req);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        expired
+    }
+
+    #[allow(dead_code)]
+    pub fn in_flight_count(&self) -> usize {
+        self.utterances.values().map(|u| u.in_flight.len()).sum()
+    }
+
+    fn locate_request(&self, request_id: u64) -> Option<(u64, usize)> {
+        self.utterances.iter().find_map(|(id, u)| {
+            u.in_flight
+                .iter()
+                .position(|r| r.request_id == request_id)
+                .map(|idx| (*id, idx))
         })
     }
 
@@ -376,13 +478,30 @@ fn new_utterance(id: u64, text: &str, now_ms: u64) -> Utterance {
         seen,
         next_start: 0,
         covered_end: 0,
+        confirmed_end: 0,
         epoch: 0,
         pending: None,
         in_flight: Vec::new(),
         translations: BTreeMap::new(),
         next_span: 1,
+        failed_end: 0,
+        failed_revision: u64::MAX,
+        failures: 0,
+        retry_after_ms: 0,
         finished: false,
     }
+}
+
+fn mark_failed(u: &mut Utterance, req: &DraftRequest, now_ms: u64, backoff_ms: u64) {
+    if req.end_byte == u.failed_end && req.revision == u.failed_revision {
+        u.failures = u.failures.saturating_add(1);
+    } else {
+        u.failed_end = req.end_byte;
+        u.failed_revision = req.revision;
+        u.failures = 1;
+    }
+    u.retry_after_ms = now_ms.saturating_add(backoff_ms.max(1));
+    u.covered_end = u.confirmed_end.max(req.start_byte);
 }
 
 fn update_revision(id: u64, u: &mut Utterance, text: &str, now_ms: u64) {
@@ -407,7 +526,14 @@ fn update_revision(id: u64, u: &mut Utterance, text: &str, now_ms: u64) {
         u.translations.clear();
         u.next_start = 0;
         u.covered_end = 0;
+        u.confirmed_end = 0;
         u.epoch += 1;
+        u.failed_end = 0;
+        u.failed_revision = u64::MAX;
+        u.failures = 0;
+    } else if text.len() > u.failed_end {
+        // 后续新词到达后允许对新快照做一次受控尝试，不沿用旧前缀的“已失败两次”判定。
+        u.failures = 0;
     }
     // 回改跨入已在途范围：真实在途请求仍占用唯一槽位直至回调收尾，完成时因范围不匹配被拒绝；
     // 不能在网络仍运行时删掉它并并发发出第二个请求。
@@ -488,6 +614,18 @@ fn make_request(
     let first_seen = seen_at(u, u.next_start);
     let deadline = first_seen.saturating_add(config.deadline_ms);
     let is_final = u.final_seq.is_some();
+    let mut request_ready_ms = if is_final {
+        now_ms
+    } else {
+        ready_ms.min(deadline).max(now_ms)
+    };
+    if candidate_end <= u.failed_end && u.revision == u.failed_revision {
+        // 同一失败前缀最多重试一次；之后等原文继续增长产生新快照，避免高 CPU 空转。
+        if u.failures >= 2 {
+            return None;
+        }
+        request_ready_ms = request_ready_ms.max(u.retry_after_ms);
+    }
     let req = DraftRequest {
         request_id: next_request,
         utterance_id: u.id,
@@ -498,12 +636,9 @@ fn make_request(
         source,
         context,
         first_seen_ms: first_seen,
-        ready_ms: if is_final {
-            now_ms
-        } else {
-            ready_ms.min(deadline).max(now_ms)
-        },
+        ready_ms: request_ready_ms,
         deadline_ms: deadline,
+        in_flight_deadline_ms: 0,
         final_seq: u.final_seq,
         epoch: u.epoch,
     };
@@ -518,8 +653,13 @@ fn advance_saturated_window(u: &mut Utterance, max_units: usize) {
     if start >= u.text.len() || source_units(&u.text[start..]) <= max_units {
         return;
     }
+    let covered = char_boundary_at_or_before(&u.text, u.covered_end.min(u.text.len()));
+    if covered <= start || source_units(&u.text[start..covered]) < max_units {
+        return;
+    }
     let bounded = bounded_end(&u.text, start, u.text.len(), max_units);
-    if bounded > start && u.covered_end >= bounded {
+    // 追加的空白可能把“到第 33 个单位前”的边界向后推，但已覆盖满 32 个单位即可进入下一窗。
+    if bounded > start && covered <= bounded {
         u.pending = None;
         u.next_start = bounded;
         u.covered_end = bounded;
@@ -598,33 +738,41 @@ fn available_boundary(text: &str, end: usize, start: usize, keep_words: bool) ->
 }
 
 fn bounded_end(text: &str, start: usize, end: usize, max_units: usize) -> usize {
+    if max_units == 0 || start >= end {
+        return start.max(0).min(text.len()).min(end);
+    }
     if source_units(&text[start..end]) <= max_units {
         return end;
     }
     let mut units = 0;
     let mut word = false;
-    let mut last_good = start;
-    let mut char_end = start;
-    for ch in text[start..end].chars() {
-        char_end += ch.len_utf8();
-        if ch.is_whitespace() || is_punctuation(ch) {
-            word = false;
-        } else if is_cjk(ch) {
+    let mut cut = start;
+    for (offset, ch) in text[start..end].char_indices() {
+        let next = start + offset + ch.len_utf8();
+        if is_cjk(ch) {
+            if units >= max_units {
+                return cut;
+            }
             units += 1;
             word = false;
-            last_good = char_end;
+            cut = next;
         } else if ch.is_alphanumeric() {
             if !word {
+                if units >= max_units {
+                    // 第 33 个单位开始前才切：第 32 个英文词完整保留，不切半个单词。
+                    return cut;
+                }
                 units += 1;
                 word = true;
             }
-            last_good = char_end;
-        }
-        if units >= max_units {
-            return if is_cjk(ch) { char_end } else { last_good };
+            cut = next;
+        } else {
+            // 空白与标点跟随前一个完整单位，下一窗从第 33 个单位的起点开始。
+            word = false;
+            cut = next;
         }
     }
-    end
+    cut.min(end)
 }
 
 fn previous_boundary(text: &str, start: usize, max_units: usize) -> usize {
@@ -655,8 +803,23 @@ fn previous_boundary(text: &str, start: usize, max_units: usize) -> usize {
     }
 }
 
-fn common_chars(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+/// 跨预译短窗组合累计译文：英文/数字边界若两侧都缺空白则补一个空格，中文与标点直接拼接。
+fn join_translations(translations: &BTreeMap<usize, String>) -> String {
+    let mut output = String::new();
+    for text in translations.values() {
+        let piece = text.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if let (Some(left), Some(right)) = (output.chars().last(), piece.chars().next())
+            && left.is_ascii_alphanumeric()
+            && right.is_ascii_alphanumeric()
+        {
+            output.push(' ');
+        }
+        output.push_str(piece);
+    }
+    output
 }
 
 fn common_prefix_bytes(a: &str, b: &str) -> usize {
@@ -905,5 +1068,91 @@ mod tests {
         // 空结束包之后槽位已释放，下一次截止仍可继续派发。
         let rest = p.poll(5000);
         assert!(!rest.is_empty());
+    }
+
+    #[test]
+    fn finalized_utterance_id_is_never_reused_and_empty_endpoint_retires() {
+        let mut p = DraftPlanner::new(cfg());
+        assert_eq!(p.partial("hello", 0), Some((1, 1)));
+        // 端点改写很大仍接管同一识别流的临时段，不按文本相似度新建孤儿段。
+        assert_eq!(p.finalize(1, "hello world, a completely rewritten tail", 10), Some((1, 2)));
+        let finalized = p.poll(10).remove(0);
+        assert_eq!(finalized.utterance_id, 1);
+        assert_eq!(p.utterance_for_final(1), Some(1));
+        p.complete(finalized.request_id, "完整译文", true).unwrap();
+        p.finish(1);
+        // 旧段已 F 即不能被同文新 P 复用。
+        assert_eq!(p.partial("hello", 20), Some((2, 1)));
+        // 空端点退役当前临时段（含同文），下一轮必得新 ID；旧 ID 的迟到回调被拒绝。
+        let req = p.poll(20).into_iter().find(|r| r.utterance_id == 2).unwrap();
+        p.endpoint_reset();
+        assert!(p.complete(req.request_id, "迟到", true).is_none());
+        assert_eq!(p.partial("hello", 30), Some((3, 1)));
+    }
+
+    #[test]
+    fn bounded_window_keeps_32nd_english_word_whole_and_advances_after_append() {
+        let mut p = DraftPlanner::new(cfg());
+        let prefix = format!("{}international markets continue", "a ".repeat(31));
+        p.partial(&prefix, 0);
+        let first = p.poll(0).remove(0);
+        assert!(first.source.trim_end().ends_with("international"), "must not cut a word: {:?}", first.source);
+        assert_eq!(source_units(&first.source), 32);
+        assert_eq!(p.complete(first.request_id, "第一窗", true).unwrap().complete, true);
+        let second = p.poll(1).remove(0);
+        assert_eq!(second.start_byte, first.end_byte, "next window starts at previous boundary");
+        assert!(second.source.starts_with("markets"), "no overlap/leak: {:?}", second.source);
+
+        // 恰好 32 个单位的首窗已被覆盖后，追加后文必须先推进窗口，不能重复派发/卡死。
+        let mut exact = DraftPlanner::new(cfg());
+        let baseline = "a ".repeat(32);
+        exact.partial(&baseline, 0);
+        let req = exact.poll(0).remove(0);
+        assert_eq!(source_units(&req.source), 32);
+        exact.complete(req.request_id, "首窗", true).unwrap();
+        exact.partial(&format!("{baseline} extra tail"), 10).unwrap();
+        let next = exact.poll(10).remove(0);
+        assert!(next.start_byte > 0, "must advance to appended content: {next:?}");
+        assert!(next.source.contains("extra"), "next window covers new tail: {:?}", next.source);
+    }
+
+    #[test]
+    fn timeout_failure_releases_slot_with_backoff_and_no_busy_spin() {
+        let mut config = cfg();
+        config.max_in_flight_ms = 1_000;
+        let mut p = DraftPlanner::new(config);
+        p.partial("hello world", 0);
+        let req = p.poll(0).remove(0);
+        assert_eq!(p.in_flight_count(), 1);
+        let expired = p.expire(req.in_flight_deadline_ms);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(p.in_flight_count(), 0);
+        assert!(p.complete(req.request_id, "迟到", true).is_none());
+        // 失败后受控退避，不是立刻空转；一次重试仍失败则跳过该前缀直到原文增长。
+        assert!(p.poll(req.in_flight_deadline_ms).is_empty());
+        let retry = p.poll(req.in_flight_deadline_ms + config.retry_backoff_ms).remove(0);
+        assert_eq!(retry.source, req.source);
+        assert!(p.fail(retry.request_id, 2_000));
+        assert!(p.poll(2_100).is_empty());
+        assert_eq!(p.next_wakeup(2_100), None);
+        p.partial("hello world again ", 2_200).unwrap();
+        let newer = p.poll(2_200).remove(0);
+        assert!(newer.source.contains("again"));
+    }
+
+    #[test]
+    fn cross_window_translation_keeps_english_word_separation() {
+        let mut config = cfg();
+        config.max_source_tokens = 2;
+        let mut p = DraftPlanner::new(config);
+        p.partial("one two three", 0);
+        let first = p.poll(0).remove(0);
+        assert_eq!(first.source, "one two ");
+        let done = p.complete(first.request_id, "uno dos", true).unwrap();
+        assert_eq!(done.cumulative, "uno dos");
+        let second = p.poll(1).remove(0);
+        assert_eq!(second.source, "three");
+        let done = p.complete(second.request_id, "tres", true).unwrap();
+        assert_eq!(done.cumulative, "uno dos tres", "english blocks must not glue words");
     }
 }

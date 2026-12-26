@@ -30,6 +30,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -47,7 +48,7 @@ class CaptureService : Service() {
     private class CloudEvent(val seq:Long, val text:String, val done:Boolean)
     private class DraftCloudEvent(val requestId:Long, val text:String, val done:Boolean)
 
-    private class Session(val withRecognition: Boolean) {
+    private class Session(val withRecognition: Boolean, initialShowTranslation: Boolean) {
         @Volatile var stopRequested = false
         @Volatile var wavRequested = false
         @Volatile var rms = -1
@@ -59,15 +60,21 @@ class CaptureService : Service() {
         @Volatile var seq = 0L
         @Volatile var previewSeen = false
         @Volatile var transport: CloudTransport? = null
-        val timeline = CaptionTimeline(translationEnabled = false)
+        @Volatile var activeFinalSeq = 0L
+        val timeline = CaptionTimeline(translationEnabled = false, showTranslation = initialShowTranslation)
         val history: CaptionHistory get() = timeline.history
         var config = TranslationConfig(0,0)
+        @Volatile var configLoaded = false
         var hasLocal = false
         var refine = false
         var lastFinalAt = 0L
         val response = AtomicReference<CloudEvent?>(null)
         val draftResponse = ConcurrentLinkedQueue<DraftCloudEvent>()
         val draftTransports = ConcurrentHashMap<Long, CloudTransport>()
+        @Volatile var startedAtMs: Long = 0L
+        @Volatile var transcriptKey: String = ""
+        val checkpointQueued = AtomicBoolean(false)
+        @Volatile var lastCheckpointAt: Long = 0L
     }
 
     // 计时起点是 AudioRecord 已启动；这里不测量标注出词时刻或屏幕呈现时刻。
@@ -101,7 +108,11 @@ class CaptureService : Service() {
         val exportDetail: String,
         val recognition: Recognition,
         val captions: CaptionLiveSnapshot,
-        val translationStatus: String
+        val translationStatus: String,
+        /** 与 captions 同一次 history.read() 的原子视图，供首页统一展示选择器使用。 */
+        val captionRead: CaptionHistoryRead,
+        /** 活动会话实际加载的翻译方式 0/1/2；无活动会话为 -1。 */
+        val translationMode: Int = -1
     )
 
     companion object {
@@ -126,6 +137,11 @@ class CaptureService : Service() {
             evictedCount = 0, lastEvictedSeq = null, overflowDropped = 0L,
             overflowFirstSeq = null, overflowLastSeq = null, engineStopped = false, closed = true
         )
+        private val EMPTY_VIEW = CaptionListView(
+            sessionId = 0L, version = 0L, entries = emptyList(), oldestSeq = null, newestSeq = null,
+            evictedCount = 0, lastEvictedSeq = null, engineStopped = false, closed = true
+        )
+        private val EMPTY_READ = CaptionHistoryRead(EMPTY_CAPTIONS, EMPTY_VIEW)
 
         // 生命周期和全局状态由主线程维护；采集线程只发布当前 Session 的易变字段。
         private var active: CaptureService? = null
@@ -145,6 +161,7 @@ class CaptureService : Service() {
         internal fun state(): Status {
             val job = active?.session
             val canStop = phase == Phase.STARTING || phase == Phase.RECORDING
+            val read = job?.history?.read()
             return Status(
                 detail = detail,
                 busy = canStop || phase == Phase.STOPPING,
@@ -156,8 +173,10 @@ class CaptureService : Service() {
                 saving = exportBusy,
                 exportDetail = exportDetail,
                 recognition = job?.recognition ?: inactiveRecognition,
-                captions = job?.history?.snapshot() ?: EMPTY_CAPTIONS,
-                translationStatus = job?.translationStatus.orEmpty()
+                captions = read?.live ?: EMPTY_CAPTIONS,
+                translationStatus = job?.translationStatus.orEmpty(),
+                captionRead = read ?: EMPTY_READ,
+                translationMode = if (job?.configLoaded == true) job.config.mode else -1
             )
         }
 
@@ -199,6 +218,10 @@ class CaptureService : Service() {
             }
         }
 
+        /** 运行时只切换“原文 ↔ 原文+译文”展示；翻译、授权、传输和缓存保持不变。 */
+        internal fun setShowTranslation(show: Boolean): Boolean =
+            active?.session?.history?.setShowTranslation(show) ?: false
+
         internal fun requestWav() {
             if (!BuildConfig.DEBUG || phase != Phase.RECORDING || exportBusy) return
             val job = active?.session ?: return
@@ -219,6 +242,19 @@ class CaptureService : Service() {
             exportBusy = false
             exportDetail = result
         }
+
+        private val transcriptIo = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "SubtitleLite-Transcript").apply { isDaemon = true }
+        }
+
+        /** 把已组装好的不可变快照交给单线程落盘；调用方只为活动会话的唯一一次结算提交任务。 */
+        internal fun submitTranscript(task: () -> Unit) {
+            try {
+                transcriptIo.execute(task)
+            } catch (_: RuntimeException) {
+                DebugLog.warn("transcript.save_failed", "stage=executor")
+            }
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -231,6 +267,7 @@ class CaptureService : Service() {
     private var stopFailed = false
     private var stopKey: String? = null
     private var overlay: SubtitleOverlay? = null
+    @Volatile private var transcriptSettlementStarted = false
     private val drawCaptions = object: Runnable {
         override fun run() {
             val job = session ?: return
@@ -264,6 +301,12 @@ class CaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // 普通用户运行日志目录与残留会话检查点恢复；恢复本身幂等，日志与字幕分目录。
+        Persistence.initialize(applicationContext)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             STOP -> {
@@ -283,6 +326,7 @@ class CaptureService : Service() {
     private fun startCapture(intent: Intent) {
         val cancelled = phase == Phase.STOPPING
         active = this
+        transcriptSettlementStarted = false
         // 进程中允许重用尚未销毁的 Service 实例；停止状态必须属于当前会话。
         stopDetail = null
         stopFailed = false
@@ -333,7 +377,12 @@ class CaptureService : Service() {
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
-            val next = Session(intent.getBooleanExtra(WITH_RECOGNITION, false))
+            val next = Session(
+                intent.getBooleanExtra(WITH_RECOGNITION, false),
+                OverlaySettings.read(this).showTranslation
+            )
+            next.startedAtMs = System.currentTimeMillis()
+            next.transcriptKey = TranscriptStore.token(next.startedAtMs, next.history.sessionId)
             Thread({ capture(next, config) }, "SubtitleLite-capture").start()
             session = next
             if (next.withRecognition) {
@@ -398,9 +447,12 @@ class CaptureService : Service() {
         } else {
             // 非阻塞读取允许采集线程在读操作之间安全地关闭 AudioRecord。
             job.stopRequested = true
+            // 先拿不可变快照再关闭历史（close 会清空内存字幕）；活动会话 id 保证只结算一次。
+            settleTranscript(job)
             job.history.close()
             job.response.set(null)
             job.transport?.cancel()
+            job.activeFinalSeq = 0L
             job.draftTransports.values.forEach { it.cancel() }
             job.draftTransports.clear()
             job.draftResponse.clear()
@@ -410,6 +462,8 @@ class CaptureService : Service() {
 
     private fun finishStop() {
         if (active !== this) return
+        // 采集线程因错误自行结束时不经过 beginStop，这里补一次幂等结算。
+        session?.let { settleTranscript(it) }
         closeOverlay()
         main.removeCallbacks(verifyNotification)
         session?.history?.close()
@@ -469,6 +523,7 @@ class CaptureService : Service() {
             if (modelDirectory != null && !job.stopRequested) {
                 job.config = TranslationSettings.load(this)
                 job.timeline.setTranslationEnabled(job.config.mode != 0)
+                job.configLoaded = true
                 job.hasLocal = job.config.mode != 0 && ExtraModels.verified(this,false)
                 job.refine = !job.stopRequested && ExtraModels.enabled(this) && ExtraModels.verified(this,true)
                 job.translationStatus = when (DraftRouting.route(
@@ -620,7 +675,8 @@ class CaptureService : Service() {
         job.recognition = Recognition(RecognitionPhase.LOADING, "正在加载端侧模型…")
         val startedAt = SystemClock.elapsedRealtime()
         val ready = try {
-            NativeCapture.enableAsr(handle, modelDirectory.absolutePath, job.config.mode, job.config.target,
+            NativeCapture.enableAsr(handle, modelDirectory.absolutePath, job.config.mode, job.config.source,
+                job.config.target, OverlaySettings.read(this).visual.boundaryProfile,
                 job.hasLocal, job.refine, job.config.allowCloudDraft)
         } catch (failure: LinkageError) {
             fallbackRecognition(job, "engine_unavailable", "端侧识别组件不可用。")
@@ -640,7 +696,8 @@ class CaptureService : Service() {
 
     private fun pollRecognition(job: Session, handle: Long, stats: RecognitionStats) {
         job.response.getAndSet(null)?.let { response ->
-            if (response.seq == job.seq && !job.stopRequested) {
+            // 活动请求身份由 Rust Lane 的执行者校验，不再按最新显示 seq（job.seq）过滤旧回包。
+            if (!job.stopRequested) {
                 NativeCapture.cloudResult(handle,response.seq,response.text.toByteArray(Charsets.UTF_8),response.done)
             }
         }
@@ -680,9 +737,7 @@ class CaptureService : Service() {
                     job.seq = effect.seq
                     job.lastFinalAt = now
                     job.previewSeen = false
-                    job.transport?.cancel()
-                    job.transport = null
-                    job.response.set(null)
+                    // 新 F 不再取消/覆盖上一段正式翻译；Rust FIFO 按段收尾，旧段 D 只补历史。
                     job.translationStatus = if (job.config.mode != 0) "等待译文…" else ""
                     if (stats.finalCount == 1L) DebugLog.event("asr.first_final", "capture_elapsed_ms=$elapsedMs")
                 }
@@ -693,37 +748,67 @@ class CaptureService : Service() {
                         DebugLog.event("mt.first", "id=${effect.seq} after_final_ms=${now - job.lastFinalAt}")
                     }
                 }
-                is CaptionEffect.StatusApplied -> if (effect.seq == job.seq) {
+                is CaptionEffect.StatusApplied -> {
                     val code = effect.code
-                    job.translationStatus = when (code) {
-                        "loading" -> "正在加载端侧翻译模型…"
-                        "translating" -> "正在本地翻译…"
-                        "cloud" -> "云端翻译"
-                        "offline" -> "端侧翻译"
-                        "fallback" -> "云端不可用 · 已改用端侧翻译"
-                        "cache" -> "本次会话缓存"
-                        "missing" -> "未安装翻译模型 · 仅显示原文"
-                        "off" -> "仅显示原文"
-                        else -> "翻译暂不可用 · 保留原文"
+                    // Rust 已结束/回退该活动正式请求：取消对应真实传输，迟到回调在 Rust 不再有效。
+                    if (effect.seq == job.activeFinalSeq && job.transport != null &&
+                        (code == "loading" || code == "translating" || isTerminalTranslation(code))) {
+                        job.transport?.cancel()
+                        job.transport = null
+                        job.response.set(null)
+                        job.activeFinalSeq = 0L
                     }
-                    val logCode = if (code in setOf("cloud", "offline", "fallback", "cache", "missing",
-                            "loading", "translating", "off")) code else "unavailable"
-                    DebugLog.event("mt.state", "id=${effect.seq} code=$logCode")
+                    // 只有当前可见的最新段能更新顶部总状态；旧段状态只由历史层就地展示。
+                    if (effect.seq == job.seq) {
+                        job.translationStatus = when (code) {
+                            "loading" -> "正在加载端侧翻译模型…"
+                            "translating" -> "正在本地翻译…"
+                            "cloud" -> "云端翻译"
+                            "offline" -> "端侧翻译"
+                            "fallback" -> "云端不可用 · 已改用端侧翻译"
+                            "cache" -> "本次会话缓存"
+                            "missing" -> "未安装翻译模型 · 仅显示原文"
+                            "off" -> "仅显示原文"
+                            "queue_overflow" -> "翻译排队已满 · 本段未翻译"
+                            "incomplete_steps", "incomplete_timeout", "incomplete_input",
+                            "incomplete_decode", "incomplete" -> "译文不完整 · 本段未译出全文"
+                            else -> "翻译暂不可用 · 保留原文"
+                        }
+                        val logCode = if (code in setOf("cloud", "offline", "fallback", "cache", "missing",
+                                "loading", "translating", "off", "queue_overflow", "incomplete_steps",
+                                "incomplete_timeout", "incomplete_input", "incomplete_decode")) code else "unavailable"
+                        DebugLog.event("mt.state", "id=${effect.seq} code=$logCode")
+                    }
                 }
-                is CaptionEffect.DoneApplied -> if (effect.seq == job.seq) {
-                    job.translationStatus = when (effect.provider) {
-                        "cache" -> "本次会话缓存"
-                        "cloud" -> "云端翻译"
-                        "offline" -> "端侧翻译"
-                        "fallback" -> "云端不可用 · 已改用端侧翻译"
-                        else -> "翻译完成"
+                is CaptionEffect.DoneApplied -> {
+                    if (effect.seq == job.activeFinalSeq) {
+                        job.transport?.cancel()
+                        job.transport = null
+                        job.response.set(null)
+                        job.activeFinalSeq = 0L
                     }
-                    DebugLog.event("mt.done", "id=${effect.seq} provider=${providerLogName(effect.provider)}")
+                    if (effect.seq == job.seq) {
+                        job.translationStatus = when (effect.provider) {
+                            "cache" -> "本次会话缓存"
+                            "cloud" -> "云端翻译"
+                            "offline" -> "端侧翻译"
+                            "fallback" -> "云端不可用 · 已改用端侧翻译"
+                            else -> "翻译完成"
+                        }
+                        DebugLog.event("mt.done", "id=${effect.seq} provider=${providerLogName(effect.provider)}")
+                    }
                 }
                 is CaptionEffect.CloudRequested -> {
-                    if (effect.seq == job.seq && effect.target in 1..2 && job.config.mode == 2) {
-                        runCloud(job, effect.seq, effect.target, effect.source)
+                    // 正式翻译由单个执行者顺序请求；按活动请求身份路由，不因最新可见 seq 变化丢弃旧 C。
+                    if (job.config.mode == 2 && TranslationCapabilities.cloudSupports(effect.direction)) {
+                        runCloud(job, effect.seq, effect.direction, effect.text)
+                    } else {
+                        DebugLog.warn("mt.cloud_rejected", "id=${effect.seq} reason=capability_gate")
                     }
+                }
+                is CaptionEffect.DraftCancelRequested -> {
+                    job.draftTransports.remove(effect.requestId)?.cancel()
+                    DebugLog.event("draft.cancelled", "request=${effect.requestId} reason=${if (effect.reason == "deadline") "deadline" else "other"}")
                 }
                 is CaptionEffect.EngineStopped -> {
                     // 不把 JNI 载荷传到日志或 UI，即使当前实现只返回固定错误文本。
@@ -741,11 +826,17 @@ class CaptureService : Service() {
                             DraftRouting.route(job.config.mode, job.hasLocal, job.config.allowCloudDraft),
                             job.config.mode == 2, job.config.allowCloudDraft
                         )) {
-                        runDraftCloud(job, effect.requestId, effect.target, effect.source)
+                        if (TranslationCapabilities.cloudSupports(effect.direction)) {
+                            runDraftCloud(job, effect.requestId, effect.direction, effect.text)
+                        } else {
+                            DebugLog.warn("mt.draft_rejected", "request=${effect.requestId} reason=capability_gate")
+                        }
                     }
                 }
                 CaptionEffect.Ignored -> Unit
             }
+            // 有字幕变化时节流写活动检查点；真正的完成文件只在会话结束时原子产生。
+            scheduleCheckpoint(job)
         }
     }
 
@@ -754,30 +845,46 @@ class CaptureService : Service() {
         else -> "other"
     }
 
-    private fun runCloud(job:Session, id:Long, target:Int, source:String) {
-        if (job.stopRequested || job.config.mode != 2 || job.seq != id) return
+    private fun isTerminalTranslation(code: String): Boolean =
+        code in setOf("missing", "unavailable", "off", "disabled", "queue_overflow", "draft_failed", "incomplete") ||
+            code.startsWith("incomplete_")
+
+    /**
+     * 单执行者顺序发起正式云端请求：按活动请求身份（seq）路由，新 F 不清响应/不取消旧 C。
+     * 正式请求结束、回退或终态失败后旧回调失效；停止/撤权时由会话统一取消全部传输。
+     */
+    private fun runCloud(job: Session, id: Long, direction: TranslationDirection, source: String) {
+        if (job.stopRequested || job.config.mode != 2 ||
+            !TranslationCapabilities.cloudSupports(direction)) return
+        job.transport?.cancel()
+        job.response.set(null)
         val call = CloudTransport(job.config)
         job.transport = call
-        fun publish(text:String, done:Boolean) {
-            if (!job.stopRequested && job.transport === call && job.seq == id) {
-                job.response.set(CloudEvent(id,text,done))
+        job.activeFinalSeq = id
+        fun publish(text: String, done: Boolean) {
+            if (!job.stopRequested && job.transport === call && job.activeFinalSeq == id) {
+                job.response.set(CloudEvent(id, text, done))
+                if (done) {
+                    job.transport = null
+                    job.activeFinalSeq = 0L
+                }
             }
         }
         val work = Runnable {
-            if (job.stopRequested || job.seq != id || job.transport !== call) return@Runnable
-            try { publish(call.translate(source,target) { publish(it,false) },true) }
-            catch (_:Exception) { publish("",true) }
+            if (job.stopRequested || job.transport !== call || job.activeFinalSeq != id) return@Runnable
+            try { publish(call.translate(source, direction) { publish(it, false) }, true) }
+            catch (_: Exception) { publish("", true) }
         }
-        try { Thread(work,"SubtitleLite-cloud").start() }
-        catch (_:RuntimeException) { publish("",true) }
+        try { Thread(work, "SubtitleLite-cloud").start() }
+        catch (_: RuntimeException) { publish("", true) }
     }
 
     /** 独立请求号路由云端预译；不读写正式请求的单槽，不因新 F 取消旧草稿。 */
-    private fun runDraftCloud(job: Session, requestId: Long, target: Int, source: String) {
+    private fun runDraftCloud(job: Session, requestId: Long, direction: TranslationDirection, source: String) {
         if (job.stopRequested || !DraftRouting.mayTransmitDraft(
                 DraftRouting.route(job.config.mode, job.hasLocal, job.config.allowCloudDraft),
                 job.config.mode == 2, job.config.allowCloudDraft
-            )) return
+            ) || !TranslationCapabilities.cloudSupports(direction)) return
         val call = CloudTransport(job.config)
         if (job.draftTransports.putIfAbsent(requestId, call) != null) return
         fun publish(text: String, done: Boolean) {
@@ -789,7 +896,7 @@ class CaptureService : Service() {
         val work = Runnable {
             if (job.stopRequested || job.draftTransports[requestId] !== call) return@Runnable
             try {
-                publish(call.translate(source, target) { publish(it, false) }, true)
+                publish(call.translate(source, direction) { publish(it, false) }, true)
             } catch (_: Exception) {
                 publish("", true)
             }
@@ -801,11 +908,88 @@ class CaptureService : Service() {
         }
     }
 
+    private fun transcriptSnapshot(job: Session, now: Long): TranscriptSession {
+        val loaded = job.configLoaded
+        val config = job.config
+        val mode = if (loaded) config.mode else TranslationSettings.mode(this)
+        val source = if (loaded) config.source else TranslationSettings.source(this)
+        val target = if (loaded) config.target else TranslationSettings.target(this)
+        val modeLabel = when (mode) {
+            0 -> "仅原文"
+            1 -> "本地翻译"
+            else -> "云端翻译"
+        }
+        val direction = if (mode == 0) "不翻译（仅原文）" else LanguageSettings.describe(source, target)
+        return TranscriptSession(
+            key = job.transcriptKey,
+            sessionId = job.history.sessionId,
+            startedAtMs = job.startedAtMs,
+            endedAtMs = now,
+            modeLabel = modeLabel,
+            directionLabel = direction,
+            entries = job.history.transcriptEntries()
+        )
+    }
+
+    /** 主线程在历史关闭前调用；单线程执行器保证与之前排队的检查点保持顺序，同 key 只结算一次。 */
+    private fun settleTranscript(job: Session) {
+        if (transcriptSettlementStarted) return
+        transcriptSettlementStarted = true
+        if (job.transcriptKey.isEmpty()) return
+        val snapshot = try {
+            transcriptSnapshot(job, System.currentTimeMillis())
+        } catch (_: RuntimeException) {
+            DebugLog.warn("transcript.save_failed", "stage=snapshot")
+            return
+        }
+        val store = Persistence.transcriptStore(applicationContext)
+        val count = snapshot.entries.size
+        submitTranscript {
+            try {
+                val saved = store.complete(snapshot)
+                if (saved == null) DebugLog.event("transcript.not_saved", "reason=empty")
+                else DebugLog.event("transcript.saved", "entries=$count")
+            } catch (_: Exception) {
+                DebugLog.warn("transcript.save_failed", "stage=complete")
+            }
+        }
+    }
+
+    /** 采集线程调用，最多每秒提交一次；执行时若已进入结算则跳过，由完成文件覆盖/淘汰活动检查点。 */
+    private fun scheduleCheckpoint(job: Session) {
+        if (job.stopRequested || transcriptSettlementStarted || job.transcriptKey.isEmpty()) return
+        val elapsed = SystemClock.elapsedRealtime()
+        if (elapsed - job.lastCheckpointAt < 1_000L) return
+        if (!job.checkpointQueued.compareAndSet(false, true)) return
+        job.lastCheckpointAt = elapsed
+        val snapshot = try {
+            transcriptSnapshot(job, System.currentTimeMillis())
+        } catch (_: RuntimeException) {
+            job.checkpointQueued.set(false)
+            return
+        }
+        if (snapshot.entries.isEmpty()) {
+            job.checkpointQueued.set(false)
+            return
+        }
+        val store = Persistence.transcriptStore(applicationContext)
+        submitTranscript {
+            try {
+                if (!job.stopRequested && !transcriptSettlementStarted) store.checkpoint(snapshot)
+            } catch (_: Exception) {
+                DebugLog.warn("transcript.checkpoint_failed", "stage=write")
+            } finally {
+                job.checkpointQueued.set(false)
+            }
+        }
+    }
+
     private fun fallbackRecognition(job: Session, reason: String, detail: String) {
         DebugLog.warn("asr.fallback", "reason=$reason")
         job.history.onEngineStopped(SystemClock.elapsedRealtime())
         job.transport?.cancel()
         job.transport = null
+        job.activeFinalSeq = 0L
         job.response.set(null)
         job.draftTransports.values.forEach { it.cancel() }
         job.draftTransports.clear()

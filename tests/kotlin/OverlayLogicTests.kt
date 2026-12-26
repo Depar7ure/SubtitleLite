@@ -635,6 +635,111 @@ private fun adaptiveOverlayPolicyTests() {
     }
 }
 
+private fun repairOverlayControlsTests() {
+    test("V101-F 可变宽独立控件：按规格取宽高、不重叠、不移动或缩放主窗") {
+        val d = display(2400)
+        val anchor = OverlayAnchor(0.5, 0.4)
+        val specs = listOf(
+            ControlSpec(ButtonKind.MOVE, 144, 144),
+            ControlSpec(ButtonKind.EXPAND, 144, 144),
+            ControlSpec(ButtonKind.RETURN_LIVE, 214, 144),
+            ControlSpec(ButtonKind.READ_STATUS, 330, 102)
+        )
+        val base = OverlayGeometry.layoutControls(
+            d, anchor, 600, 180, listOf(ControlSpec(ButtonKind.EXPAND, 144, 144)), gapPx
+        )
+        val frame = OverlayGeometry.layoutControls(d, anchor, 600, 180, specs, gapPx)
+        expect(base.caption, frame.caption, "adding controls leaves caption rectangle unchanged")
+        check(frame.controlsFit, "normal portrait must fit all four controls")
+        expect(specs.map { it.kind }, frame.buttons.map { it.kind }, "same-level independent order")
+        for ((spec, slot) in specs.zip(frame.buttons)) {
+            expect(spec.width, slot.rect.width, "actual slot width ${spec.kind}")
+            expect(spec.height, slot.rect.height, "actual slot height ${spec.kind}")
+            check(slot.rect.left >= d.safe.left && slot.rect.top >= d.safe.top &&
+                slot.rect.right <= d.safe.right && slot.rect.bottom <= d.safe.bottom, "slot inside safe ${slot.rect}")
+            check(!slot.rect.intersects(frame.caption), "slot does not cover text ${slot.rect}")
+        }
+        for (i in frame.buttons.indices) for (j in i + 1 until frame.buttons.size) {
+            check(!frame.buttons[i].rect.intersects(frame.buttons[j].rect), "slots $i/$j do not overlap")
+        }
+        val centerY = frame.buttons.first().rect.centerY
+        for (slot in frame.buttons) near(centerY, slot.rect.centerY, 0.51, "same row centers align")
+        // 不同阅读/通知状态只增少控件，主窗矩形与几何仍保持一致。
+        val onlyExpand = OverlayGeometry.layoutControls(
+            d, anchor, 600, 180, listOf(ControlSpec(ButtonKind.EXPAND, 144, 144)), gapPx
+        )
+        expect(frame.caption, onlyExpand.caption, "removing reading controls leaves main rect unchanged")
+        for (y in listOf(0.0, 0.2, 0.4, 0.6, 0.8, 1.0)) {
+            val a = OverlayAnchor(0.5, y)
+            val one = OverlayGeometry.layoutControls(d, a, 600, 180, specs.take(1), gapPx)
+            val all = OverlayGeometry.layoutControls(d, a, 600, 180, specs, gapPx)
+            expect(one.caption, all.caption, "anchor y=$y caption fixed before external controls")
+        }
+    }
+
+    test("V101-F 窄屏状态缩短/换行/翻边/优先降级，controlsFit=false 仍不留越界窗") {
+        expect("回看", CaptionPresentation.statusControlLabel(false, 0, null, false), "zero unread")
+        expect("回看 · 3 条新字幕", CaptionPresentation.statusControlLabel(false, 3, null, false), "full status")
+        expect("回看 +3", CaptionPresentation.statusControlLabel(false, 3, null, compact = true), "compact unread status")
+        expect("部分字幕可能缺失",
+            CaptionPresentation.statusControlLabel(true, 0, "字幕事件积压，部分内容可能缺失", compact = true),
+            "short notice label")
+        check(CaptionPresentation.statusControlLabel(false, 3, "字幕事件积压，部分内容可能缺失", false)!!
+            .contains("回看 · 3 条新字幕"), "full accessibility/expanded text keeps count")
+
+        val specs = listOf(
+            ControlSpec(ButtonKind.MOVE, 72, 72),
+            ControlSpec(ButtonKind.EXPAND, 72, 72),
+            ControlSpec(ButtonKind.RETURN_LIVE, 140, 72),
+            ControlSpec(ButtonKind.READ_STATUS, 220, 54)
+        )
+        val narrow = DisplayGeometry(ScreenRect(0, 0, 360, 400), ScreenRect(0, 0, 360, 400))
+        val wrapped = OverlayGeometry.layoutControls(narrow, OverlayAnchor(0.5, 0.5), 300, 60, specs, 6)
+        check(wrapped.controlsFit, "narrow but enough height wraps outside caption")
+        expect(specs.map { it.kind }, wrapped.buttons.map { it.kind }, "all controls retained")
+        check(wrapped.buttons.map { it.rect.top }.distinct().size >= 2, "actual external wrapping into rows")
+        verifyIndependentSlots(wrapped, narrow, specs)
+
+        val short = DisplayGeometry(ScreenRect(0, 0, 360, 320), ScreenRect(0, 0, 360, 320))
+        val degraded = OverlayGeometry.layoutControls(short, OverlayAnchor(0.5, 0.5), 300, 60, specs, 6)
+        check(!degraded.controlsFit, "dropping controls must be reported, not silently marked fit")
+        val kept = degraded.buttons.map { it.kind }
+        check(ButtonKind.RETURN_LIVE in kept && ButtonKind.EXPAND in kept, "keep return-live and expand first")
+        check(ButtonKind.READ_STATUS !in kept, "read-only status is first degraded")
+        verifyIndependentSlots(degraded, short, degraded.buttons.mapNotNull { slot -> specs.firstOrNull { it.kind == slot.kind } })
+
+        for (height in listOf(160, 200, 240, 280, 320)) {
+            val tiny = DisplayGeometry(ScreenRect(0, 0, 360, height), ScreenRect(0, 0, 360, height))
+            for (anchor in listOf(OverlayAnchor(0.0, 0.0), OverlayAnchor(0.5, 0.5), OverlayAnchor(1.0, 1.0))) {
+                val frame = OverlayGeometry.layoutControls(tiny, anchor, 300, 60, specs, 6)
+                // 无论 controlsFit true/false，实际返回的每个 slot 都必须合法；不可用时宁可不挂。
+                for (slot in frame.buttons) {
+                    check(slot.rect.left >= 0 && slot.rect.top >= 0 &&
+                        slot.rect.right <= 360 && slot.rect.bottom <= height, "no out-of-screen slot $slot")
+                    check(!slot.rect.intersects(frame.caption), "no slot covers caption $slot")
+                }
+                verifyIndependentSlots(frame, tiny, frame.buttons.mapNotNull { slot -> specs.firstOrNull { it.kind == slot.kind } })
+            }
+        }
+    }
+}
+
+private fun verifyIndependentSlots(frame: OverlayFrame, display: DisplayGeometry, specs: List<ControlSpec>) {
+    expect(frame.buttons.size, specs.size, "reported slots match specs")
+    for ((spec, slot) in specs.zip(frame.buttons)) {
+        expect(spec.kind, slot.kind, "kind order")
+        expect(spec.width, slot.rect.width, "width ${spec.kind}")
+        expect(spec.height, slot.rect.height, "height ${spec.kind}")
+        val r = slot.rect
+        check(r.left >= display.safe.left && r.top >= display.safe.top &&
+            r.right <= display.safe.right && r.bottom <= display.safe.bottom, "slot inside safe $r")
+        check(!r.intersects(frame.caption), "slot does not intersect caption $r")
+    }
+    for (i in frame.buttons.indices) for (j in i + 1 until frame.buttons.size) {
+        check(!frame.buttons[i].rect.intersects(frame.buttons[j].rect), "independent windows must not overlap")
+    }
+}
+
 fun main() {
     gestureTests()
     readerBasicTimers()
@@ -643,5 +748,6 @@ fun main() {
     compactViewportTests()
     continuousGestureTests()
     adaptiveOverlayPolicyTests()
+    repairOverlayControlsTests()
     finishTests("overlay-logic")
 }

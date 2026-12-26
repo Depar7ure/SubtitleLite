@@ -12,7 +12,7 @@ extern Capture *subtitle_capture_create(uint32_t rate, uint8_t diagnostics);
 extern int32_t subtitle_capture_push(Capture *, const int16_t *, size_t);
 extern size_t subtitle_capture_snapshot(const Capture *, uint8_t *, size_t);
 extern void subtitle_capture_destroy(Capture *);
-extern uint8_t subtitle_capture_enable_asr(Capture *, const char *, int32_t, int32_t, uint8_t, uint8_t, uint8_t);
+extern uint8_t subtitle_capture_enable_asr(Capture *, const char *, int32_t, int32_t, int32_t, int32_t, uint8_t, uint8_t, uint8_t);
 extern void subtitle_cloud_result(const Capture *, uint64_t, const uint8_t *, size_t, uint8_t);
 extern void subtitle_cloud_draft_result(const Capture *, uint64_t, const uint8_t *, size_t, uint8_t);
 extern size_t subtitle_capture_poll_asr(const Capture *, uint8_t *, size_t);
@@ -69,14 +69,16 @@ JNIEXPORT void JNICALL Java_com_harness_subtitlelite_NativeCapture_destroy(
 }
 
 JNIEXPORT jboolean JNICALL Java_com_harness_subtitlelite_NativeCapture_enableAsr(
-        JNIEnv *env, jclass type, jlong handle, jstring directory, jint mode, jint target,
+        JNIEnv *env, jclass type, jlong handle, jstring directory, jint mode, jint source, jint target,
+        jint profile,
         jboolean local, jboolean refine, jboolean allow_cloud_draft) {
     (void)type;
     if (!handle || !directory) return JNI_FALSE;
     /* Android's app-private filesDir for this ASCII package uses ASCII. */
     const char *path = (*env)->GetStringUTFChars(env, directory, NULL);
     if (!path) return JNI_FALSE;
-    uint8_t success = subtitle_capture_enable_asr((Capture *)(intptr_t)handle, path, mode, target,
+    uint8_t success = subtitle_capture_enable_asr((Capture *)(intptr_t)handle, path, mode, source, target,
+                                                  profile,
                                                   local, refine, allow_cloud_draft);
     (*env)->ReleaseStringUTFChars(env, directory, path);
     return success ? JNI_TRUE : JNI_FALSE;

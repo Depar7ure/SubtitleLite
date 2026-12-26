@@ -9,7 +9,8 @@ internal object NativeCapture {
     // JNI 按静态方法绑定到 com.harness.subtitlelite.NativeCapture。
     @JvmStatic external fun create(rate: Int): Long
     // 模型初始化由采集线程在读取 PCM 前发起，后续推理由 Rust 工作线程处理。
-    @JvmStatic external fun enableAsr(handle: Long, modelDirectory: String, mode: Int, target: Int,
+    @JvmStatic external fun enableAsr(handle: Long, modelDirectory: String, mode: Int, source: Int, target: Int,
+        boundaryProfile: Int,
         local: Boolean, refine: Boolean, allowCloudDraft: Boolean): Boolean
     @JvmStatic external fun cloudResult(handle: Long, seq: Long, utf8: ByteArray, done: Boolean)
     @JvmStatic external fun cloudDraftResult(handle: Long, requestId: Long, utf8: ByteArray, done: Boolean)

@@ -23,14 +23,22 @@ internal object AdaptiveOverlaySizing {
 
     fun isLandscape(bounds: ScreenRect): Boolean = bounds.width > bounds.height
 
-    fun heightLimit(bounds: ScreenRect): Int =
-        if (isLandscape(bounds)) LANDSCAPE_MAX_HEIGHT_PX else PORTRAIT_MAX_HEIGHT_PX
+    private fun scaled(base: Int, percent: Int): Int {
+        val p = OverlayStyleRules.clampPercent(percent)
+        return ((base.toLong() * p + 50L) / 100L).toInt().coerceAtLeast(1)
+    }
 
-    fun widthLimit(safeWidth: Int): Int = minOf(TARGET_WIDTH_PX, safeWidth.coerceAtLeast(1))
+    fun scaledIdleHeight(percent: Int = 100): Int = maxOf(64, scaled(IDLE_HEIGHT_PX, percent))
 
-    fun idle(safe: ScreenRect, bounds: ScreenRect): AdaptiveOverlayBounds {
-        val width = widthLimit(safe.width)
-        val height = minOf(IDLE_HEIGHT_PX, safe.height)
+    fun heightLimit(bounds: ScreenRect, heightPercent: Int = 100): Int =
+        scaled(if (isLandscape(bounds)) LANDSCAPE_MAX_HEIGHT_PX else PORTRAIT_MAX_HEIGHT_PX, heightPercent)
+
+    fun widthLimit(safeWidth: Int, widthPercent: Int = 100): Int =
+        minOf(scaled(TARGET_WIDTH_PX, widthPercent), safeWidth.coerceAtLeast(1))
+
+    fun idle(safe: ScreenRect, bounds: ScreenRect, widthPercent: Int = 100, heightPercent: Int = 100): AdaptiveOverlayBounds {
+        val width = widthLimit(safe.width, widthPercent)
+        val height = minOf(scaledIdleHeight(heightPercent), safe.height)
         return AdaptiveOverlayBounds(width, height, IDLE_ALPHA, idle = true)
     }
 
@@ -38,9 +46,10 @@ internal object AdaptiveOverlaySizing {
         safeWidth: Int,
         naturalTextWidthPx: Float,
         horizontalPaddingPx: Int,
-        minWindowWidthPx: Int
+        minWindowWidthPx: Int,
+        widthPercent: Int = 100
     ): Int {
-        val limit = widthLimit(safeWidth)
+        val limit = widthLimit(safeWidth, widthPercent)
         val desired = ceil(naturalTextWidthPx.coerceAtLeast(0f)).toInt() +
             horizontalPaddingPx.coerceAtLeast(0)
         val floor = minOf(minWindowWidthPx.coerceAtLeast(1), limit)
@@ -52,9 +61,10 @@ internal object AdaptiveOverlaySizing {
         bounds: ScreenRect,
         contentHeightPx: Int,
         verticalPaddingPx: Int,
-        minWindowHeightPx: Int = IDLE_HEIGHT_PX
+        minWindowHeightPx: Int = IDLE_HEIGHT_PX,
+        heightPercent: Int = 100
     ): Int {
-        val limit = minOf(heightLimit(bounds), safe.height)
+        val limit = minOf(heightLimit(bounds, heightPercent), safe.height)
         val floor = minOf(minWindowHeightPx.coerceAtLeast(1), limit)
         return (contentHeightPx.coerceAtLeast(0) + verticalPaddingPx.coerceAtLeast(0))
             .coerceIn(floor, limit)

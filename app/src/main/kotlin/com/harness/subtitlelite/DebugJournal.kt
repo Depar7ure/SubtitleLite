@@ -36,10 +36,12 @@ internal object DebugLog {
     private val journal = DebugJournal(1000)
 
     fun event(name: String, detail: String = "") {
+        RunLog.record("INFO", name, detail)
         if (BuildConfig.DEBUG) journal.record("INFO", name, detail)
     }
 
     fun warn(name: String, detail: String = "") {
+        RunLog.record("WARN", name, detail)
         if (BuildConfig.DEBUG) journal.record("WARN", name, detail)
     }
 

@@ -18,7 +18,11 @@ internal data class OverlayReadState(
     val newestSeq: Long?,
     val liveDraft: CaptionDraft? = null,
     /** 无当前可见文字时仍保留自适应底板：近透明、2085×100 目标并按安全区限幅。 */
-    val idleVisible: Boolean = false
+    val idleVisible: Boolean = false,
+    /** 当前识别会话实际是否启用翻译；纯原文会话不保留译文行与等待状态。 */
+    val translationEnabled: Boolean = true,
+    /** 会话级“显示译文”热切换；只影响展示，翻译仍按原授权继续。 */
+    val showTranslation: Boolean = true
 ) {
     val controlsVisible: Boolean get() = mainVisible || onlyExpandButton
 }
@@ -64,6 +68,9 @@ internal class OverlayReader(
 
     fun listVersion(): Long = lastRead?.view?.version ?: history.view().version
 
+    /** 与最近一次 observe 同一帧的不可变读写结果；展示层不得再单独调用 history.snapshot()。 */
+    fun frameRead(): CaptionHistoryRead = lastRead ?: history.read()
+
     fun observe(now: Long): OverlayReadState {
         lastNow = now
         val read = history.read()
@@ -89,7 +96,11 @@ internal class OverlayReader(
         } else {
             timersActive = false
         }
-        return buildState(read.live).copy(liveDraft = read.live.liveDraft)
+        return buildState(read.live).copy(
+            liveDraft = read.live.liveDraft,
+            translationEnabled = read.live.translationEnabled,
+            showTranslation = read.live.showTranslation
+        )
     }
 
     fun tapAdvance(): Boolean {
