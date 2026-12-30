@@ -123,6 +123,19 @@ internal class CompactViewportState(
         livePull = false
     }
 
+    /** 展开列表选中了某句，收起时对齐该段开头；后续更新继续按 key 保存位置。 */
+    fun readFrom(key: String): Boolean {
+        val index = blocks.indexOfFirst { it.key == key }
+        if (index < 0) return false
+        following = false
+        livePull = false
+        anchorKey = key
+        anchorIndex = index
+        anchorFraction = 0f
+        offset = starts[index]
+        return true
+    }
+
     fun returnLive() {
         following = true
         livePull = false
@@ -214,7 +227,7 @@ internal class CompactViewportState(
         for (i in blocks.indices) {
             val start = starts[i]
             val end = start + travels[i] + if (i < blocks.lastIndex) gap else 0f
-            if (at <= end) {
+            if (at < end || i == blocks.lastIndex) {
                 index = i
                 break
             }

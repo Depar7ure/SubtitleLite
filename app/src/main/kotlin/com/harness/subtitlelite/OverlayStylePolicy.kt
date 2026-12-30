@@ -21,7 +21,11 @@ internal data class CaptionTextStyle(
     }
 }
 
-/** 与 Alpha1 兼容的 v2 视觉设置；默认值（100/100、19sp、原白/译浅绿、系统动态色、无玻璃）不改变旧行为。 */
+/**
+ * 与 Alpha1 兼容的 v2 视觉设置；默认值（100/100、19sp、原白/译浅绿、系统动态色、无玻璃）不改变旧行为。
+ * `heightProgress` 独立于旧 `heightPercent`：null 表示未设置（保留旧自适应/可重置），
+ * 非 null 为 0..1000 的明确高度进度（0=当前字体所需高度，1000=半屏/安全区上限）。
+ */
 internal data class OverlayVisualStyle(
     val widthPercent: Int = 100,
     val heightPercent: Int = 100,
@@ -32,7 +36,11 @@ internal data class OverlayVisualStyle(
     /** 轻量半透明玻璃拟态预设；只改变 Drawable，不做真实模糊。 */
     val glass: Boolean = false,
     /** 0=保守（Alpha1 等价）、1=均衡（实验）、2=灵敏（实验）。仅影响下一次开始的会话。 */
-    val boundaryProfile: Int = 0
+    val boundaryProfile: Int = 0,
+    /** 显式设置优先于旧 heightPercent，决定有字主窗高度上限。 */
+    val heightProgress: Int? = null,
+    /** 降低实时字幕条底色浓度，展开面板仍使用深底。不覆盖已有字号、颜色和字体文件。 */
+    val lightStrips: Boolean = false
 ) {
     companion object {
         const val MIN_PERCENT = 50
@@ -51,6 +59,11 @@ internal object OverlayStyleRules {
     fun clampPercent(value: Int) = value.coerceIn(OverlayVisualStyle.MIN_PERCENT, OverlayVisualStyle.MAX_PERCENT)
     fun clampTheme(value: Int) = value.coerceIn(OverlayVisualStyle.THEME_SYSTEM_DYNAMIC, OverlayVisualStyle.THEME_BRAND_DARK)
     fun clampBoundary(value: Int) = value.coerceIn(0, 2)
+    fun clampHeightProgress(value: Int) = value.coerceIn(0, AdaptiveOverlaySizing.HEIGHT_PROGRESS_MAX)
+
+    /** 偏好读取的纯逻辑：键不存在保持 null（旧自适应），存在才夹取为 0..1000，便于离线验证兼容读取。 */
+    fun decodeHeightProgress(present: Boolean, stored: Int): Int? =
+        if (present) clampHeightProgress(stored) else null
 
     /** 只接受私有目录内的安全文件名；任何路径分隔符、空白、未知扩展名都回退系统字体。 */
     fun sanitizeFontKey(key: String): String = key.trim().takeIf { FONT_KEY.matches(it) } ?: ""
@@ -68,7 +81,8 @@ internal object OverlayStyleRules {
         source = normalizeText(style.source, CaptionTextStyle.SOURCE_DEFAULT),
         translation = normalizeText(style.translation, CaptionTextStyle.TRANSLATION_DEFAULT),
         themeMode = clampTheme(style.themeMode),
-        boundaryProfile = clampBoundary(style.boundaryProfile)
+        boundaryProfile = clampBoundary(style.boundaryProfile),
+        heightProgress = style.heightProgress?.let { clampHeightProgress(it) }
     )
 
     fun parseHexColor(text: String): Int? {

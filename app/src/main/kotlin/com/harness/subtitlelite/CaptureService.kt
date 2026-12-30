@@ -191,7 +191,8 @@ class CaptureService : Service() {
         }
 
         internal fun requestStart(context: Context, result: Int, token: Intent, withRecognition: Boolean) {
-            if (state().busy) return
+            // 模型下载、手动导入、移除与采集共用忙锁；模型任务进行中不启动任何采集。
+            if (state().busy || ExtraModels.busy.get()) return
             lastPeak = -1
             inactiveRecognition = initialRecognition(withRecognition)
             DebugLog.event("capture.requested", "recognition=$withRecognition")
@@ -386,7 +387,11 @@ class CaptureService : Service() {
             Thread({ capture(next, config) }, "SubtitleLite-capture").start()
             session = next
             if (next.withRecognition) {
-                overlay = SubtitleOverlay(this, next.history)
+                overlay = SubtitleOverlay(this, next.history) { text ->
+                    if (!next.configLoaded) null else LanguageSettings.resolve(
+                        next.config.source, next.config.target, text, next.config.mode == 2
+                    )?.label
+                }
                 main.post(drawCaptions)
             }
             main.postDelayed(verifyNotification, NOTIFICATION_CHECK_MS)
@@ -655,6 +660,8 @@ class CaptureService : Service() {
         job.recognition = Recognition(RecognitionPhase.LOADING, "正在校验端侧模型…")
         val startedAt = SystemClock.elapsedRealtime()
         return try {
+            // 识别前确保私有 models 根已初始化/旧目录迁移完成，并与安装共用同一原子发布结果。
+            ModelStoragePolicy.initialize(filesDir)
             val directory = ModelPack.installedDir(this)
             val valid = ModelPack.isInstalled(this)
             DebugLog.event("asr.model_check", "valid=$valid elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
@@ -662,8 +669,11 @@ class CaptureService : Service() {
             if (directory.exists()) {
                 fallbackRecognition(job, "model_invalid", "已安装模型校验失败；为保护既有文件，不会自动覆盖。")
             } else {
-                fallbackRecognition(job, "model_missing", "未安装模型，请先导入本版模型 ZIP。")
+                fallbackRecognition(job, "model_missing", "未安装模型，请先在模型中心下载或导入本版模型 ZIP。")
             }
+            null
+        } catch (failure: ModelPolicyException) {
+            fallbackRecognition(job, "model_storage", "模型目录初始化未完成：${failure.message ?: "请重试。"} 原模型文件未被覆盖。")
             null
         } catch (failure: RuntimeException) {
             fallbackRecognition(job, "model_check_failed", "无法校验模型文件。")

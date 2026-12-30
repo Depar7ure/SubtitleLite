@@ -28,6 +28,8 @@ internal data class OverlaySettings(
         const val BUTTON = 1
         const val MOVE_MODE = "move_mode"
         const val BOUNDARY_PROFILE = "boundary_profile"
+        /** 新高度进度 0..1000；键缺失=未设置，继续使用旧 height_percent 自适应。 */
+        const val HEIGHT_PROGRESS = "height_progress"
         private const val ENABLED = "enabled"
 
         fun preferences(context: Context): SharedPreferences =
@@ -63,7 +65,11 @@ internal data class OverlaySettings(
                     ),
                     themeMode = getInt("theme_mode", OverlayVisualStyle.THEME_SYSTEM_DYNAMIC),
                     glass = getBoolean("glass_style", false),
-                    boundaryProfile = getInt(BOUNDARY_PROFILE, 0)
+                    lightStrips = getBoolean("light_strips", false),
+                    boundaryProfile = getInt(BOUNDARY_PROFILE, 0),
+                    heightProgress = OverlayStyleRules.decodeHeightProgress(
+                        contains(HEIGHT_PROGRESS), getInt(HEIGHT_PROGRESS, 0)
+                    )
                 )
             )
             OverlaySettings(
@@ -79,7 +85,7 @@ internal data class OverlaySettings(
 
     fun saveStyle(context: Context) {
         val v = OverlayStyleRules.normalize(visual)
-        preferences(context).edit()
+        val editor = preferences(context).edit()
             .putInt("font", v.source.fontSp)
             .putInt("position", position)
             .putInt("opacity", opacity.coerceIn(MIN_OPACITY, MAX_OPACITY))
@@ -95,7 +101,11 @@ internal data class OverlaySettings(
             .putInt("translation_color", v.translation.colorArgb)
             .putInt("theme_mode", v.themeMode)
             .putBoolean("glass_style", v.glass)
+            .putBoolean("light_strips", v.lightStrips)
             .putInt(BOUNDARY_PROFILE, v.boundaryProfile)
-            .apply()
+        // 未设置/重置推荐时删除新键，让旧 height_percent 自适应重新生效；旧键仍按原格式写入。
+        val progress = v.heightProgress
+        if (progress != null) editor.putInt(HEIGHT_PROGRESS, progress) else editor.remove(HEIGHT_PROGRESS)
+        editor.apply()
     }
 }

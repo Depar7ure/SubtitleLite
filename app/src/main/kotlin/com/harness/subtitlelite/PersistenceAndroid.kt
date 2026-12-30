@@ -12,19 +12,31 @@ internal object Persistence {
     fun transcriptDirectory(context: Context): File = File(context.applicationContext.filesDir, "transcripts")
     fun transcriptStore(context: Context): TranscriptStore = TranscriptStore(transcriptDirectory(context), 5)
     fun logStore(context: Context): RotatingLogStore? {
-        RunLog.attach(logDirectory(context))
-        return RunLog.current()
+        return try {
+            RunLog.attach(logDirectory(context))
+            RunLog.current()
+        } catch (_: RuntimeException) {
+            null
+        }
     }
 
     /** 首次进入进程时挂接运行日志并幂等恢复残留活动会话检查点；不创建任何外部存储权限。 */
     fun initialize(context: Context) {
-        RunLog.attach(logDirectory(context))
+        try {
+            RunLog.attach(logDirectory(context))
+        } catch (_: RuntimeException) {
+            // 日志挂接失败只影响运行元数据，不能阻断主界面或记录页。
+        }
         if (!initialized.compareAndSet(false, true)) return
         val recovered = try {
             transcriptStore(context).recover()
-        } catch (_: RuntimeException) {
+        } catch (_: Exception) {
             -1
         }
-        DebugLog.event("transcript.recovered", "count=$recovered")
+        try {
+            DebugLog.event("transcript.recovered", "count=$recovered")
+        } catch (_: RuntimeException) {
+            // 记录初始化结果本身失败也不能让 Activity 启动失败。
+        }
     }
 }

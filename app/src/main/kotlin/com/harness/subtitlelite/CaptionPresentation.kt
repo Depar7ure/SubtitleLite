@@ -94,7 +94,16 @@ internal object CaptionPresentation {
  * 临时 P 只配对当前草稿，绝不把上一条定稿的译文贴到新轮原文下面。
  */
 internal object CaptionDisplaySelector {
-    private fun entryKey(entry: CaptionEntry): String =
+    /** 展开态的尾行只在视图中存在；F 到来时由真实条目接管，不占历史容量或未读。 */
+    fun expandedPartial(live: CaptionLiveSnapshot, showTranslation: Boolean): CaptionEntry? {
+        if (live.partial.isBlank() || live.closed || live.engineStopped) return null
+        val line = home(live, showTranslation).partial ?: return null
+        return CaptionEntry(Long.MIN_VALUE, line.original, line.translation,
+            if (line.translation != null) TranslationState.TRANSLATING else TranslationState.ORIGINAL_ONLY,
+            live.partialRevision, 0L, previewOrigin = PreviewOrigin.DRAFT)
+    }
+
+    fun entryKey(entry: CaptionEntry): String =
         if (entry.utteranceId > 0) "u:${entry.utteranceId}" else "s:${entry.seq}"
 
     private fun entryLine(entry: CaptionEntry, showTranslation: Boolean): CaptionDisplayLine {

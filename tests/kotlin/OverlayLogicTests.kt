@@ -128,7 +128,8 @@ private fun readerBasicTimers() {
         val timeline = CaptionTimeline(true)
         val reader = OverlayReader(timeline.history, 7_000L)
         var state = reader.observe(1_000)
-        check(!state.mainVisible && !state.controlsVisible, "empty session no window")
+        check(!state.mainVisible && state.onlyExpandButton && state.controlsVisible,
+            "empty valid session exposes only the history toggle")
         check(state.idleVisible, "empty session shows near-transparent adaptive idle panel")
         timeline.wire("P\tHELLO. i AM", 1_000)
         state = reader.observe(1_000)
@@ -137,7 +138,8 @@ private fun readerBasicTimers() {
         check(!state.onlyExpandButton && state.displayedEntry == null, "no history from P")
         check(reader.observe(7_999).mainVisible, "just before 7s")
         state = reader.observe(8_000)
-        check(!state.mainVisible && !state.controlsVisible, "exact expiry with no history hides all")
+        check(!state.mainVisible && state.onlyExpandButton && state.controlsVisible,
+            "exact expiry with no history keeps only the history toggle")
         check(state.idleVisible, "expiry returns to idle panel")
         timeline.wire("P\tHELLO THERE", 9_000)
         state = reader.observe(9_000)
@@ -625,7 +627,7 @@ private fun adaptiveOverlayPolicyTests() {
             "portrait max height")
         expect(316, AdaptiveOverlaySizing.activeHeight(landscape.safe, landscape.bounds, 2000, 22),
             "landscape max height")
-        expect(100, AdaptiveOverlaySizing.activeHeight(portrait.safe, portrait.bounds, 20, 10), "active floor")
+        expect(30, AdaptiveOverlaySizing.activeHeight(portrait.safe, portrait.bounds, 20, 10), "no idle floor")
         near(0.78f, AdaptiveOverlaySizing.alpha(false, 0.78f, 0.80f), 0.0001f, "default active alpha")
         near(0.50f, AdaptiveOverlaySizing.alpha(false, 0.50f, 0.78f), 0.0001f, "configured lower active alpha still raised")
         near(0.60f, AdaptiveOverlaySizing.alpha(false, 0.78f, 0.60f), 0.0001f, "touch obscuring cap respected")
@@ -740,7 +742,265 @@ private fun verifyIndependentSlots(frame: OverlayFrame, display: DisplayGeometry
     }
 }
 
+private fun alpha3ControlTests() {
+    test("A3 有效会话无历史也给独立 ⇅ 与空态历史，收起回到静默，关闭/停止后无键无底板") {
+        val timeline = CaptionTimeline(true)
+        val reader = OverlayReader(timeline.history, 7_000L)
+        var state = reader.observe(1_000)
+        check(!state.mainVisible && state.onlyExpandButton && state.controlsVisible,
+            "empty valid session offers the history toggle")
+        check(state.idleVisible, "empty valid session keeps the low-alpha idle panel")
+        expect(listOf(ButtonKind.EXPAND), OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true),
+            "idle boundary exposes only the toggle even in button mode")
+        check(!OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "idle base plate releases touches")
+        expect("⇅", OverlayControlPolicy.operationSymbol(ButtonKind.EXPAND, moveFixed = true).symbol, "toggle symbol")
+        expect("展开字幕历史",
+            OverlayControlPolicy.operationDescription(ButtonKind.EXPAND, state.expanded, moveFixed = true),
+            "collapsed toggle description")
+
+        reader.setExpanded(true)
+        state = reader.observe(1_100)
+        check(state.expanded && state.mainVisible && !state.onlyExpandButton && !state.idleVisible,
+            "expand from empty history opens the list area")
+        expect(0, state.size, "no history yet")
+        expect(emptyList<CaptionEntry>(), reader.entries(), "empty history view shown")
+        expect(emptyList<ButtonKind>(), OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true),
+            "expanded move and collapse actions are inside the header")
+        expect(emptyList<ButtonKind>(), OverlayControlPolicy.buttonKinds(state, buttonMoveMode = false),
+            "direct mode has no duplicate collapse key outside")
+        expect("收起字幕历史",
+            OverlayControlPolicy.operationDescription(ButtonKind.EXPAND, state.expanded, moveFixed = true),
+            "expanded toggle description")
+        check(OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "expanded history accepts touches")
+        state = reader.observe(120_000)
+        check(state.expanded && state.mainVisible && !state.idleVisible,
+            "expanded empty history never falls to the idle timer")
+
+        reader.setExpanded(false)
+        state = reader.observe(120_001)
+        check(!state.mainVisible && state.onlyExpandButton && state.controlsVisible && state.idleVisible,
+            "collapse returns the empty session to silent toggle + idle plate")
+
+        timeline.history.close()
+        state = reader.observe(120_100)
+        check(!state.mainVisible && !state.controlsVisible && !state.onlyExpandButton && !state.idleVisible,
+            "closed session retires panel, toggle and controls")
+        expect(emptyList<ButtonKind>(), OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true),
+            "closed session exposes no controls")
+
+        val stopped = CaptionTimeline(true)
+        val stoppedReader = OverlayReader(stopped.history, 7_000L)
+        stopped.wire("F\t1\tFIRST.", 10)
+        var stoppedState = stoppedReader.observe(10)
+        check(stoppedState.mainVisible && stoppedState.controlsVisible, "live before engine stop")
+        stopped.wire("E\tstopped", 20)
+        stoppedState = stoppedReader.observe(20)
+        check(!stoppedState.mainVisible && !stoppedState.controlsVisible &&
+            !stoppedState.onlyExpandButton && !stoppedState.idleVisible,
+            "engine stop retires every window control")
+    }
+
+    test("A3 空态展开中原孤立即新字幕：只更新历史列表，锚点/计时不被打断") {
+        val timeline = CaptionTimeline(true)
+        val reader = OverlayReader(timeline.history, 7_000L)
+        reader.observe(0)
+        reader.setExpanded(true)
+        var state = reader.observe(10)
+        check(state.expanded && state.mainVisible && state.size == 0, "empty expanded history")
+        timeline.wire("P\tHELLO", 20)
+        state = reader.observe(20)
+        check(state.expanded && state.mainVisible && !state.showLivePartial && state.size == 0,
+            "expanded history does not insert a partial as a history row")
+        timeline.wire("F\t1\tFIRST.", 30)
+        state = reader.observe(30)
+        check(state.expanded && state.mainVisible && state.following && state.size == 1 && state.anchorSeq == null,
+            "following expanded view tracks the first final without leaving history")
+        reader.lockUserScroll(1)
+        state = reader.observe(31)
+        check(state.expanded && !state.following && state.anchorSeq == 1L, "manual scroll can lock expanded history")
+        timeline.wire("F\t2\tSECOND.", 40)
+        state = reader.observe(40)
+        check(state.expanded && state.mainVisible && state.anchorSeq == 1L && state.unreadFinals == 1,
+            "new final does not pull locked expanded history")
+        state = reader.observe(500_000)
+        check(state.expanded && state.mainVisible && !state.idleVisible && state.anchorSeq == 1L,
+            "timer never interrupts expanded history reading")
+    }
+
+    test("A3 静默边界只留 ⇅；回看/展开历史不被计时与新字幕打断，收起恢复所读段") {
+        val timeline = CaptionTimeline(true)
+        val reader = OverlayReader(timeline.history, 7_000L)
+        timeline.wire("P\tHELLO", 1_000)
+        var state = reader.observe(1_000)
+        check(state.mainVisible && !state.idleVisible && !state.onlyExpandButton, "partial shows on active panel")
+        expect(listOf(ButtonKind.MOVE, ButtonKind.EXPAND),
+            OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true), "live with move button mode")
+        check(OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "active panel accepts touches")
+        state = reader.observe(7_999)
+        check(state.mainVisible && !state.onlyExpandButton, "live text still visible just before 7s")
+        state = reader.observe(8_000)
+        check(!state.mainVisible && state.onlyExpandButton && state.controlsVisible && state.idleVisible,
+            "exact 7s boundary leaves only the toggle + idle plate")
+        expect(listOf(ButtonKind.EXPAND), OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true),
+            "silent boundary drops move and status keys")
+        check(!OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "silent boundary releases panel touches")
+
+        timeline.wire("P\tHELLO AGAIN", 9_000)
+        state = reader.observe(9_000)
+        check(state.mainVisible && !state.idleVisible && !state.onlyExpandButton, "new partial wakes the active panel")
+        check(OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "woken active panel accepts touches again")
+        timeline.wire("F\t1\tFIRST.", 10_000)
+        state = reader.observe(10_000)
+        check(state.displayedEntry?.seq == 1L && state.mainVisible, "first final")
+        state = reader.observe(16_999)
+        check(state.mainVisible && !state.onlyExpandButton, "final visible until 7s")
+        state = reader.observe(17_000)
+        check(state.onlyExpandButton && state.idleVisible && !state.mainVisible, "final expires to idle toggle")
+        check(!OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "idle plate pass-through after final expiry")
+
+        reader.setExpanded(true)
+        reader.returnLive()
+        state = reader.observe(17_001)
+        check(state.expanded && state.mainVisible && state.following && !state.idleVisible, "toggle opens history at latest")
+        check(reader.anchorAt(1), "anchor the first history row")
+        state = reader.observe(17_010)
+        check(state.expanded && state.mainVisible && !state.following && state.anchorSeq == 1L, "expanded reading keeps anchor")
+        expect(emptyList<ButtonKind>(), OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true),
+            "expanded reading has no external controls")
+        state = reader.observe(200_000)
+        check(state.expanded && state.mainVisible && !state.idleVisible && state.anchorSeq == 1L,
+            "expanded reading never hidden by the 7s timer")
+        timeline.wire("F\t2\tSECOND.", 200_100)
+        state = reader.observe(200_100)
+        check(state.expanded && state.mainVisible && state.anchorSeq == 1L && state.displayedEntry?.seq == 1L,
+            "new final does not pull expanded reader away from anchor")
+        expect(1, state.unreadFinals, "new final counted while reading expanded history")
+        reader.lockUserScroll(2)
+        state = reader.observe(200_200)
+        check(state.expanded && !state.following && state.anchorSeq == 2L, "manual scroll locks first visible row")
+        timeline.wire("F\t3\tTHIRD.", 200_300)
+        state = reader.observe(200_300)
+        check(state.expanded && state.mainVisible && state.anchorSeq == 2L && state.displayedEntry?.seq == 2L,
+            "locked list scroll survives another new final")
+        expect(2, state.unreadFinals, "locked scroll still counts unread finals")
+        state = reader.observe(900_000)
+        check(state.expanded && state.mainVisible && state.anchorSeq == 2L,
+            "locked expanded reading survives arbitrary timer delay")
+
+        reader.setExpanded(false)
+        state = reader.observe(900_001)
+        check(!state.expanded && state.mainVisible && !state.following && state.displayedEntry?.seq == 2L && !state.idleVisible,
+            "collapse restores the anchored reading entry")
+        check(OverlayControlPolicy.panelAcceptsTouch(state.idleVisible), "restored reading panel stays touchable")
+        expect(listOf(ButtonKind.MOVE, ButtonKind.EXPAND, ButtonKind.RETURN_LIVE, ButtonKind.READ_STATUS),
+            OverlayControlPolicy.buttonKinds(state, buttonMoveMode = true),
+            "collapsed reading exposes return-live + read-only status block")
+        state = reader.observe(1_500_000)
+        check(state.mainVisible && !state.onlyExpandButton && state.displayedEntry?.seq == 2L,
+            "collapsed reading is not interrupted by the 7s timer")
+        timeline.wire("F\t4\tFOURTH.", 1_500_100)
+        state = reader.observe(1_500_100)
+        check(state.displayedEntry?.seq == 2L && state.unreadFinals == 3, "collapsed reading keeps anchor and counts unread")
+
+        check(reader.returnLive(), "return live changes following")
+        state = reader.observe(1_500_200)
+        check(state.following && state.unreadFinals == 0 && state.mainVisible && state.displayedEntry?.seq == 4L,
+            "return live jumps to latest final")
+        state = reader.observe(1_507_199)
+        check(state.mainVisible && !state.onlyExpandButton, "return live restarts the 7s window")
+        state = reader.observe(1_507_200)
+        check(!state.mainVisible && state.onlyExpandButton && state.idleVisible, "returned-live content expires again to toggle")
+    }
+
+    test("A3 操作键：⇅◬◯↩⇄ 符号与中文说明一致、圆角矩形键面、48dp触区、窄屏保留⇅") {
+        for (density in listOf(1f, 2f, 2.625f, 4f)) {
+            val (w, h) = OverlayControlPolicy.faceSize(density)
+            check(w < 40 * density && w > h && h > 2 * OverlayControlPolicy.CORNER_DP * density,
+                "smaller rounded rectangle, not a disc or pill")
+        }
+        expect("⇅", OverlayControlPolicy.operationSymbol(ButtonKind.EXPAND, moveFixed = true).symbol, "toggle fixed")
+        expect("⇅", OverlayControlPolicy.operationSymbol(ButtonKind.EXPAND, moveFixed = false).symbol, "toggle movable")
+        expect("◬", OverlayControlPolicy.operationSymbol(ButtonKind.MOVE, moveFixed = true).symbol, "fixed symbol")
+        expect("◯", OverlayControlPolicy.operationSymbol(ButtonKind.MOVE, moveFixed = false).symbol, "movable symbol")
+        expect("↩", OverlayControlPolicy.operationSymbol(ButtonKind.RETURN_LIVE, moveFixed = true).symbol, "return live symbol")
+        expect("◬", ControlSymbol.FIXED.symbol, "symbol labels single source")
+        check(OverlayControlPolicy.operationDescription(ButtonKind.MOVE, false, true).contains("固定"), "fixed Chinese description")
+        check(OverlayControlPolicy.operationDescription(ButtonKind.MOVE, false, false).contains("可移动"), "movable Chinese description")
+        check(OverlayControlPolicy.operationDescription(ButtonKind.RETURN_LIVE, false, true).contains("回到实时"), "return live Chinese description")
+        check(OverlayControlPolicy.operationDescription(ButtonKind.EXPAND, false, true).contains("展开"), "expand Chinese description")
+        check(OverlayControlPolicy.operationDescription(ButtonKind.EXPAND, true, true).contains("收起"), "collapse Chinese description")
+        check(runCatching { OverlayControlPolicy.operationDescription(ButtonKind.READ_STATUS, false, true) }.isFailure,
+            "status hint has no operation description")
+        check(runCatching { OverlayControlPolicy.operationSpec(ButtonKind.READ_STATUS, touchPx) }.isFailure,
+            "status hint is not an operation key spec")
+        check(!OverlayControlPolicy.isOperation(ButtonKind.READ_STATUS), "status hint is not an operation")
+        check(OverlayControlPolicy.isOperation(ButtonKind.RETURN_LIVE), "return live is an operation")
+
+        expect("↩", OverlayControlPolicy.headerSymbol(HeaderAction.RETURN_LIVE).symbol, "header return uses same symbol")
+        expect("⇅", OverlayControlPolicy.headerSymbol(HeaderAction.COLLAPSE).symbol, "header collapse uses toggle symbol")
+        expect("⇄", OverlayControlPolicy.headerSymbol(HeaderAction.TRANSLATION).symbol, "translation switch symbol")
+        expect("隐藏译文，仅显示原文", OverlayControlPolicy.headerDescription(HeaderAction.TRANSLATION, true), "hide translation description")
+        expect("显示原文和译文", OverlayControlPolicy.headerDescription(HeaderAction.TRANSLATION, false), "show translation description")
+        expect(OverlayControlPolicy.operationDescription(ButtonKind.RETURN_LIVE, false, true),
+            OverlayControlPolicy.headerDescription(HeaderAction.RETURN_LIVE, true), "header and window return-live share description")
+
+        near(0.10f, AdaptiveOverlaySizing.alpha(true, 0.78f, 0.80f), 0.0001f, "idle plate alpha stays 0.10")
+        near(0.78f, OverlayControlPolicy.operationAlpha(0.78f, 0.80f), 0.0001f, "keys keep active alpha when idle")
+        near(0.60f, OverlayControlPolicy.operationAlpha(0.78f, 0.60f), 0.0001f, "system touch cap respected")
+        near(0.25f, OverlayControlPolicy.operationAlpha(0.78f, 0.25f), 0.0001f, "very low system touch cap is never exceeded")
+        near(0.50f, OverlayControlPolicy.operationAlpha(0.50f, 0.80f), 0.0001f, "configured visibility respected")
+        check(OverlayControlPolicy.operationAlpha(0.78f, 0.80f) > AdaptiveOverlaySizing.alpha(true, 0.78f, 0.80f),
+            "independent key never inherits idle 0.10 alpha")
+        check(OverlayControlPolicy.operationAlpha(0.20f, 0.80f) >= 0.30f, "operation key never silently fades to idle alpha")
+        check(OverlayControlPolicy.panelAcceptsTouch(false), "active/expanded panel takes touches")
+        check(!OverlayControlPolicy.panelAcceptsTouch(true), "idle/empty base plate passes touches through")
+
+        for (kind in listOf(ButtonKind.MOVE, ButtonKind.EXPAND, ButtonKind.RETURN_LIVE)) {
+            val spec = OverlayControlPolicy.operationSpec(kind, touchPx)
+            expect(touchPx, spec.width, "touch width $kind")
+            expect(touchPx, spec.height, "touch height $kind")
+        }
+
+        val noticeState = OverlayReadState(
+            mainVisible = true, expanded = false, onlyExpandButton = false, showLivePartial = false,
+            livePartial = "", displayedEntry = null, anchorSeq = null, following = true, unreadFinals = 0,
+            notice = "字幕事件积压，部分内容可能缺失", historyVersion = 1, size = 1,
+            oldestSeq = 1, newestSeq = 1
+        )
+        expect(listOf(ButtonKind.EXPAND, ButtonKind.READ_STATUS),
+            OverlayControlPolicy.buttonKinds(noticeState, buttonMoveMode = false), "notice adds non-clickable status block")
+        expect(listOf(ButtonKind.MOVE, ButtonKind.EXPAND, ButtonKind.READ_STATUS),
+            OverlayControlPolicy.buttonKinds(noticeState, buttonMoveMode = true), "notice + move button mode")
+        expect(emptyList<ButtonKind>(),
+            OverlayControlPolicy.buttonKinds(noticeState.copy(mainVisible = false), buttonMoveMode = true),
+            "nothing visible means no controls")
+
+        val narrow = DisplayGeometry(ScreenRect(0, 0, 360, 600), ScreenRect(0, 0, 360, 600))
+        val touchSpecs = listOf(ButtonKind.MOVE, ButtonKind.EXPAND, ButtonKind.RETURN_LIVE)
+            .map { OverlayControlPolicy.operationSpec(it, 72) }
+        val frame = OverlayGeometry.layoutControls(narrow, OverlayAnchor(0.5, 0.5), 300, 60, touchSpecs, 6)
+        check(frame.controlsFit, "narrow safe area fits all keys")
+        verifyIndependentSlots(frame, narrow, touchSpecs)
+        check(frame.buttons.all { it.rect.width == it.rect.height }, "transparent touch targets stay square")
+
+        val withStatus = touchSpecs + ControlSpec(ButtonKind.READ_STATUS, 190, 54)
+        val short = DisplayGeometry(ScreenRect(0, 0, 360, 300), ScreenRect(0, 0, 360, 300))
+        val degraded = OverlayGeometry.layoutControls(short, OverlayAnchor(0.5, 0.5), 300, 60, withStatus, 6)
+        check(!degraded.controlsFit, "short screen reports degraded controls")
+        check(ButtonKind.EXPAND in degraded.buttons.map { it.kind }, "toggle key retained under degradation")
+        check(ButtonKind.READ_STATUS !in degraded.buttons.map { it.kind }, "read-only status drops before any operation key")
+        verifyIndependentSlots(degraded, short, degraded.buttons.mapNotNull { slot -> withStatus.firstOrNull { it.kind == slot.kind } })
+
+        val tinyHeight = DisplayGeometry(ScreenRect(0, 0, 200, 220), ScreenRect(0, 0, 200, 220))
+        val onlyToggle = listOf(OverlayControlPolicy.operationSpec(ButtonKind.EXPAND, 72))
+        val tinyFrame = OverlayGeometry.layoutControls(tinyHeight, OverlayAnchor(0.5, 0.5), 200, 20, onlyToggle, 6)
+        check(tinyFrame.controlsFit, "tiny height still keeps the toggle beside a short caption")
+        verifyIndependentSlots(tinyFrame, tinyHeight, onlyToggle)
+    }
+}
+
 fun main() {
+    overlayStripTests()
     gestureTests()
     readerBasicTimers()
     readerReadingAndEviction()
@@ -749,5 +1009,6 @@ fun main() {
     continuousGestureTests()
     adaptiveOverlayPolicyTests()
     repairOverlayControlsTests()
+    alpha3ControlTests()
     finishTests("overlay-logic")
 }

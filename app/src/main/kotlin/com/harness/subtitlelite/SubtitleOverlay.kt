@@ -43,14 +43,17 @@ import kotlin.math.roundToInt
  * 悬浮窗只在主线程增删移动。几何、手势、阅读状态和字幕数据分别由纯 Kotlin 模块计算；
  * 采集线程只写 CaptionHistory，本类每 50 ms 读取同一份不可变快照。
  */
-internal class SubtitleOverlay(context: Context, private val history: CaptionHistory) {
+internal class SubtitleOverlay(
+    context: Context,
+    private val history: CaptionHistory,
+    private val direction: (String) -> String? = { null }
+) {
     private companion object {
         const val TIMEOUT_MS = 7_000L
-        const val VISUAL_DP = 34
+        const val VISUAL_DP = 26
         const val TOUCH_DP = 48
-        const val GAP_DP = 6
+        const val GAP_DP = 2
         val SOURCE_WHITE = Color.WHITE
-        val TRANSLATION_GREEN = Color.rgb(170, 255, 227)
         val HINT_COLOR = Color.rgb(132, 190, 178)
         val DARK_PANEL = Color.rgb(8, 16, 19)
         const val CONTROL_FONT_SP = 12f
@@ -239,7 +242,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             if (expandedAnchor == null) expandedAnchor = collapsedAnchor
             activeAnchor = expandedAnchor ?: collapsedAnchor ?: OverlayAnchor(0.5, 0.5)
             val choice = OverlayGeometry.expandedHeightFor(
-                display.bounds.height, display.safe.height, ui.touchPx, ui.gapPx
+                display.bounds.height, display.safe.height, 0, 0
             )
             if (choice.clampReason != null && choice.clampReason != ui.lastClampReason) {
                 ui.lastClampReason = choice.clampReason
@@ -249,7 +252,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                         "actual=${choice.height} safe_h=${display.safe.height} touch_h=${ui.touchPx} gap=${ui.gapPx}"
                 )
             }
-            captionWidth = minOf(display.safe.width, maxOf(lastCompactWidth, ui.dp(300)))
+            captionWidth = OverlayCaptionMeasure.width(display.safe.width, 100, ui.ui.resources.displayMetrics)
             captionHeight = choice.height
         } else {
             activeAnchor = collapsedAnchor ?: OverlayAnchor(0.5, 0.5)
@@ -294,31 +297,11 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
     }
 
     /**
-     * 收起态专属控件只在这里按阅读状态生成：实时仅放大(+固定/移动，按设置)+有通知时状态块；
-     * 回看才加「回到实时」与状态块；静默只保留放大；展开态不挂收起专属控件，保留外部收起。
+     * 收起态专属控件只在这里按阅读状态生成：实时仅 ⇅(+固定/移动，按设置)+有通知时状态块；
+     * 回看才加「回到实时」与状态块；静默只保留 ⇅；展开改用面板内控件。
      */
-    private fun buttonKinds(state: OverlayReadState): List<ButtonKind> {
-        if (!state.controlsVisible) return emptyList()
-        return buildList {
-            if (state.expanded) {
-                if (style.moveMode == OverlaySettings.BUTTON) add(ButtonKind.MOVE)
-                add(ButtonKind.EXPAND)
-                return@buildList
-            }
-            if (state.onlyExpandButton) {
-                add(ButtonKind.EXPAND)
-                return@buildList
-            }
-            if (style.moveMode == OverlaySettings.BUTTON) add(ButtonKind.MOVE)
-            add(ButtonKind.EXPAND)
-            if (!state.following) {
-                add(ButtonKind.RETURN_LIVE)
-                add(ButtonKind.READ_STATUS)
-            } else if (state.notice != null) {
-                add(ButtonKind.READ_STATUS)
-            }
-        }
-    }
+    private fun buttonKinds(state: OverlayReadState): List<ButtonKind> =
+        OverlayControlPolicy.buttonKinds(state, style.moveMode == OverlaySettings.BUTTON)
 
     /** 一个公共入口同时复位横向阅读视口与阅读/未读状态，只触发一次 refresh，不递归回调。 */
     private fun returnLive() {
@@ -564,7 +547,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         }
     }
 
-    private fun onRoundButton(kind: ButtonKind) {
+    private fun onControlButton(kind: ButtonKind) {
         if (closed || recognitionStopped) return
         cancelActiveGesture(false)
         when (kind) {
@@ -614,14 +597,14 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         private val root = CaptionRoot(ui)
         private val header = LinearLayout(ui)
         private val headerTitle = TextView(ui)
-        private val headerToggle = actionChip("原文+译文")
-        private val headerReturn = actionChip("回到实时")
-        private val headerCollapse = actionChip("收起")
+        private val headerMove = OverlaySymbolButton(ui)
+        private val grip = View(ui)
+        private val headerToggle = OverlaySymbolButton(ui)
+        private val headerReturn = OverlaySymbolButton(ui)
+        private val headerCollapse = OverlaySymbolButton(ui)
         private val compact = FrameLayout(ui)
         private val compactFlow = CompactCaptionView(ui)
-        private val liveView = TextView(ui)
-        private val sourceView = TextView(ui)
-        private val targetView = TextView(ui)
+        private var panelBackground: GradientDrawable? = null
         private val listArea = FrameLayout(ui)
         private val listView = ListView(ui)
         private val listEmpty = TextView(ui)
@@ -634,7 +617,15 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         private var lastMainX = Int.MIN_VALUE
         private var lastMainY = Int.MIN_VALUE
         private var lastMainAlpha = Float.NaN
+        /** 上次主窗是否接收触摸；静默/空态底板带 FLAG_NOT_TOUCHABLE，恢复有字时必须清除并触发更新。 */
+        private var lastMainTouchable = true
         private var adapterVersion = Long.MIN_VALUE
+        private var pickedInList = false
+        private var boundLive: CaptionLiveSnapshot? = null
+        private var boundList: CaptionListView? = null
+        private var boundFollowing = true
+        private var boundPartial = false
+        private var boundItems: List<CompactCaptionItem> = emptyList()
         private var adapterSource: CaptionTextStyle? = null
         private var adapterTranslationStyle: CaptionTextStyle? = null
         private var adapterSourceColor = 0
@@ -654,11 +645,6 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
 
         init {
             root.orientation = LinearLayout.VERTICAL
-            root.background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(DARK_PANEL)
-            }
-            root.clipToOutline = true
             root.setOnTouchListener { view, event ->
                 if (reader.expanded || lastState?.mainVisible != true) false
                 else handleTouch(event, view, GestureSurface.COLLAPSED_BODY)
@@ -670,19 +656,32 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 }
             }
 
+            grip.background = GradientDrawable().apply {
+                cornerRadius = dp(2).toFloat()
+                setColor(0x66FFFFFF)
+            }
+            root.addView(grip, LinearLayout.LayoutParams(dp(40), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
             header.orientation = LinearLayout.HORIZONTAL
             header.gravity = Gravity.CENTER_VERTICAL
-            header.setMinimumHeight(dp(36))
+            header.setMinimumHeight(touchPx)
             header.addView(headerTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            header.addView(headerToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
-            header.addView(headerReturn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
-            header.addView(headerCollapse, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+            header.addView(headerMove, LinearLayout.LayoutParams(touchPx, touchPx))
+            header.addView(headerToggle, LinearLayout.LayoutParams(touchPx, touchPx))
+            header.addView(headerReturn, LinearLayout.LayoutParams(touchPx, touchPx))
+            header.addView(headerCollapse, LinearLayout.LayoutParams(touchPx, touchPx))
             headerTitle.textSize = 13f
             headerTitle.setTextColor(SOURCE_WHITE)
             headerTitle.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             headerTitle.isSingleLine = true
             headerTitle.ellipsize = TextUtils.TruncateAt.END
             headerTitle.gravity = Gravity.CENTER_VERTICAL
+            headerToggle.contentDescription =
+                OverlayControlPolicy.headerDescription(HeaderAction.TRANSLATION, showTranslation = true)
+            headerReturn.contentDescription =
+                OverlayControlPolicy.headerDescription(HeaderAction.RETURN_LIVE, showTranslation = true)
+            headerCollapse.contentDescription =
+                OverlayControlPolicy.headerDescription(HeaderAction.COLLAPSE, showTranslation = true)
+            headerMove.setOnClickListener { onControlButton(ButtonKind.MOVE) }
             headerReturn.setOnClickListener { returnLive() }
             headerToggle.setOnClickListener {
                 if (closed || recognitionStopped) return@setOnClickListener
@@ -692,17 +691,14 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     refresh()
                 }
             }
-            headerCollapse.setOnClickListener {
-                cancelActiveGesture(false)
-                reader.setExpanded(false)
-                refresh()
-            }
+            headerCollapse.setOnClickListener { onControlButton(ButtonKind.EXPAND) }
+            grip.setOnTouchListener { view, event -> handleTouch(event, view, GestureSurface.EXPANDED_HEADER) }
             header.setOnTouchListener { view, event ->
                 if (!reader.expanded) false else handleTouch(event, view, GestureSurface.EXPANDED_HEADER)
             }
-            root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
+            root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, touchPx))
 
-            compact.addView(compactFlow, FrameLayout.LayoutParams(lastCompactWidth - dp(28), ViewGroup.LayoutParams.WRAP_CONTENT))
+            compact.addView(compactFlow, FrameLayout.LayoutParams(lastCompactWidth, ViewGroup.LayoutParams.WRAP_CONTENT))
             compactFlow.onReadingChanged = {
                 reader.lockCompactReading()
                 refresh()
@@ -724,6 +720,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             listView.setOnItemClickListener { _, _, position, _ ->
                 val entry = adapter.entries.getOrNull(position) ?: return@setOnItemClickListener
                 if (reader.anchorAt(entry.seq)) {
+                    pickedInList = true
                     reader.observe(SystemClock.elapsedRealtime())
                     refresh()
                 }
@@ -751,6 +748,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                         (firstVisibleItem == scrollTouchStartPos && top > scrollTouchStartTop)
                     if (movedOlder && firstVisibleItem in adapter.entries.indices) {
                         reader.lockUserScroll(adapter.entries[firstVisibleItem].seq)
+                        pickedInList = true
                         scrollTouchStartPos = -1
                         refresh()
                     }
@@ -766,23 +764,6 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         }
 
         private fun state(): OverlayReadState? = lastState
-
-        private fun actionChip(label: String): TextView = TextView(ui).apply {
-            text = label
-            textSize = 12f
-            setTextColor(TRANSLATION_GREEN)
-            gravity = Gravity.CENTER
-            isSingleLine = true
-            includeFontPadding = false
-            setPadding(dp(8), 0, dp(8), 0)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.rgb(28, 58, 60))
-            }
-            isClickable = true
-            isFocusable = true
-            contentDescription = label
-        }
 
         fun removeAll() {
             main.removeCallbacks(longPress)
@@ -802,10 +783,13 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 }
             }
             mainParams = null
+            lastMainTouchable = true
             val snapshot = buttons.values.toList()
             buttons.clear()
             for (button in snapshot) button.remove()
             headerReturn.setOnClickListener(null)
+            headerMove.setOnClickListener(null)
+            grip.setOnTouchListener(null)
             headerCollapse.setOnClickListener(null)
             headerToggle.setOnClickListener(null)
         }
@@ -824,10 +808,12 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             appliedRoles = roles
             displaySourceColor = OverlayStyleRules.readable(visual.source.colorArgb, c.contrastBase, 3.0)
             displayTranslationColor = OverlayStyleRules.readable(visual.translation.colorArgb, c.contrastBase, 3.0)
-            sourceTypeface = OverlayFonts.resolve(ui, visual.source.fontKey)
-            translationTypeface = OverlayFonts.resolve(ui, visual.translation.fontKey)
-            val radius = dp(if (visual.glass) 18 else 10).toFloat()
-            root.background = if (visual.glass) {
+            sourceTypeface = OverlayFonts.resolve(ui, visual.source.fontKey, regular = visual.lightStrips)
+            translationTypeface = OverlayFonts.resolve(ui, visual.translation.fontKey, regular = visual.lightStrips)
+            compactFlow.setStripColors(c, visual)
+            adapterVersion = Long.MIN_VALUE
+            val radius = dp(26).toFloat()
+            panelBackground = if (visual.glass) {
                 GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(c.panelTop, c.panelBottom)).apply {
                     cornerRadius = radius
                     setStroke(dp(1), c.stroke)
@@ -838,17 +824,22 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     setColor(c.panelBottom)
                 }
             }
-            root.clipToOutline = true
             headerTitle.setTextColor(c.controlText)
             listEmpty.setTextColor(c.hint)
-            for (chip in listOf(headerToggle, headerReturn, headerCollapse)) {
-                chip.setTextColor(c.accent)
-                chip.background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(c.chipBg)
-                    if (visual.glass) setStroke(dp(1), c.stroke)
-                }
-            }
+            val headerRim = if (visual.glass) c.stroke else null
+            val headerRimWidth = if (visual.glass) dp(1).toFloat() else 0f
+            headerToggle.setFace(
+                OverlayControlPolicy.headerSymbol(HeaderAction.TRANSLATION),
+                c.chipBg, c.controlText, headerRim, headerRimWidth
+            )
+            headerReturn.setFace(
+                OverlayControlPolicy.headerSymbol(HeaderAction.RETURN_LIVE),
+                c.chipBg, c.controlText, headerRim, headerRimWidth
+            )
+            headerCollapse.setFace(
+                OverlayControlPolicy.headerSymbol(HeaderAction.COLLAPSE),
+                c.chipBg, c.controlText, headerRim, headerRimWidth
+            )
         }
 
         fun prepareContent(
@@ -858,75 +849,45 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         ) {
             applyVisualStyle()
             val expanded = state.expanded && state.mainVisible
+            grip.visibility = if (expanded) View.VISIBLE else View.GONE
             header.visibility = if (expanded) View.VISIBLE else View.GONE
             listArea.visibility = if (expanded) View.VISIBLE else View.GONE
             val idle = !expanded && state.idleVisible
             compact.visibility = if (!expanded && (state.mainVisible || idle)) View.VISIBLE else View.GONE
-            root.setPadding(dp(14), dp(if (expanded) 8 else 6), dp(14), dp(if (expanded) 7 else 6))
-            updateTextViews(state, expanded)
-            if (idle) {
-                val target = AdaptiveOverlaySizing.idle(
-                    display.safe, display.bounds, style.visual.widthPercent, style.visual.heightPercent
+            val background = if (expanded || idle) panelBackground else null
+            if (root.background !== background) root.background = background
+            root.clipToOutline = expanded || idle
+            if (expanded) root.setPadding(dp(14), dp(9), dp(14), dp(12)) else root.setPadding(0, 0, 0, 0)
+            if (!expanded && (state.mainVisible || idle)) {
+                updateTextViews(state, false)
+                val visual = style.visual
+                val maxWidth = OverlayCaptionMeasure.width(display.safe.width, visual.widthPercent, ui.resources.displayMetrics)
+                val range = AdaptiveOverlaySizing.heightRange(
+                    display.bounds, display.safe, compactFlow.requiredViewportHeight()
                 )
-                val horizontalPadding = root.paddingLeft + root.paddingRight
-                val verticalPadding = root.paddingTop + root.paddingBottom
-                setCompactViewportWidth((target.width - horizontalPadding).coerceAtLeast(1))
-                compactFlow.prepareIdle((target.height - verticalPadding).coerceAtLeast(1))
-                root.measure(
-                    View.MeasureSpec.makeMeasureSpec(display.safe.width, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(display.safe.height, View.MeasureSpec.AT_MOST)
-                )
-                lastCompactWidth = root.measuredWidth.coerceAtLeast(1)
-                lastCompactHeight = root.measuredHeight.coerceAtLeast(1)
-            } else if (!expanded && state.mainVisible) {
-                val horizontalPadding = root.paddingLeft + root.paddingRight
-                val verticalPadding = root.paddingTop + root.paddingBottom
-                val maxWindowWidth = AdaptiveOverlaySizing.widthLimit(
-                    display.safe.width, style.visual.widthPercent
-                )
-                val maxWindowHeight = minOf(
-                    AdaptiveOverlaySizing.heightLimit(display.bounds, style.visual.heightPercent), display.safe.height
-                )
-                val maxViewportWidth = (maxWindowWidth - horizontalPadding).coerceAtLeast(1)
-                val maxViewportHeight = (maxWindowHeight - verticalPadding).coerceAtLeast(1)
-                val adaptive = state.following || lastCompactWidth == 0 ||
-                    lastCompactWidth > maxWindowWidth || lastCompactHeight > maxWindowHeight
-                // 主窗内部只保留字幕：不再测量/扣除收起状态行，也不为控件同步宽度或占位。
-                val availableHeight = maxViewportHeight
-                if (adaptive) {
-                    val viewport = compactFlow.prepareAdaptive(
-                        maxViewportWidth = maxViewportWidth,
-                        maxViewportHeight = availableHeight,
-                        minViewportHeight = minOf(availableHeight, (minOf(
-                            AdaptiveOverlaySizing.scaledIdleHeight(style.visual.heightPercent), maxWindowHeight
-                        ) - verticalPadding).coerceAtLeast(1)),
-                        minViewportWidth = minOf(maxViewportWidth, (dp(160) - horizontalPadding).coerceAtLeast(1))
-                    )
-                    setCompactViewportWidth(viewport.width)
+                val cap = AdaptiveOverlaySizing.compactCap(display.bounds, range, visual)
+                if (idle || !state.following) {
+                    lastCompactWidth = if (idle) maxWidth else lastCompactWidth.coerceIn(1, maxWidth)
+                    lastCompactHeight = if (idle) minOf(cap, compactFlow.singleRowHeight(),
+                        AdaptiveOverlaySizing.scaledIdleHeight(visual.heightPercent)) else range.minimum
+                    compactFlow.prepareHorizontal(lastCompactWidth, lastCompactHeight)
+                    if (previous?.expanded == true && pickedInList) state.displayedEntry?.let(compactFlow::readFrom)
                 } else {
-                    val lockedWidth = (lastCompactWidth - horizontalPadding).coerceIn(1, maxViewportWidth)
-                    val lockedHeight = (lastCompactHeight - verticalPadding).coerceIn(1, maxViewportHeight)
-                    setCompactViewportWidth(lockedWidth)
-                    compactFlow.prepareHorizontal(lockedWidth, lockedHeight)
+                    val viewport = compactFlow.prepareAdaptive(maxWidth, cap, range.maximum)
+                    lastCompactWidth = viewport.width
+                    lastCompactHeight = viewport.height
                 }
-                root.measure(
-                    View.MeasureSpec.makeMeasureSpec(display.safe.width, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(display.safe.height, View.MeasureSpec.AT_MOST)
-                )
-                lastCompactWidth = minOf(root.measuredWidth.coerceAtLeast(1), maxWindowWidth)
-                lastCompactHeight = AdaptiveOverlaySizing.activeHeight(
-                    display.safe, display.bounds,
-                    root.measuredHeight.coerceAtLeast(1) - verticalPadding, verticalPadding,
-                    minWindowHeightPx = minOf(
-                        AdaptiveOverlaySizing.scaledIdleHeight(style.visual.heightPercent), maxWindowHeight
-                    ),
-                    heightPercent = style.visual.heightPercent
-                )
+                setCompactViewportWidth(lastCompactWidth)
+                pickedInList = false
             }
-            val entries = reader.frameRead().view.entries
-            val liveEntry = reader.frameRead().live.finalEntry
+            if (!expanded) return
+            val read = reader.frameRead()
+            val entries = read.view.entries
+            val liveEntry = read.live.finalEntry
             val versionChanged = adapterVersion != state.historyVersion
             val effectiveTranslation = state.showTranslation && state.translationEnabled
+            val partial = CaptionDisplaySelector.expandedPartial(read.live, effectiveTranslation)
+            val focus = if (state.following) partial?.seq ?: liveEntry?.seq else state.anchorSeq
             val styleChanged = adapterSource != style.visual.source ||
                 adapterTranslationStyle != style.visual.translation ||
                 adapterSourceColor != displaySourceColor ||
@@ -935,18 +896,13 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 adapterTranslation != effectiveTranslation
             // 列表仍按 historyVersion 换行；展开时实时最新段仅以同 seq 的 live.finalEntry 覆盖显示，
             // 不为每个 T/V 复制 200 条列表。没有 live 时清除覆盖，回退列表投影。
-            val liveChanged = expanded && (
-                adapter.liveEntry == null && liveEntry != null ||
-                    adapter.liveEntry != null && liveEntry == null ||
-                    adapter.liveEntry?.seq != liveEntry?.seq ||
-                    adapter.liveEntry?.revision != liveEntry?.revision
-                )
+            val liveChanged = adapter.liveEntry != liveEntry || adapter.partial != partial || adapter.focusSeq != focus
             if (versionChanged || styleChanged || liveChanged || adapter.entries !== entries) {
                 val oldEntries = adapter.entries
                 var preserveSeq: Long? = null
                 var preserveOffset = 0
                 var jumpToAnchor: Long? = null
-                if (expanded && previous?.expanded == true && !state.following && listView.childCount > 0) {
+                if (previous?.expanded == true && !state.following && listView.childCount > 0) {
                     val oldAnchor = previous.anchorSeq
                     val evicted = oldAnchor != null && oldAnchor != state.anchorSeq &&
                         entries.none { it.seq == oldAnchor }
@@ -959,7 +915,9 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     }
                 }
                 adapter.entries = entries
-                adapter.liveEntry = if (expanded) liveEntry else null
+                adapter.liveEntry = liveEntry
+                adapter.partial = partial
+                adapter.focusSeq = focus
                 adapter.sourceStyle = style.visual.source
                 adapter.translationStyle = style.visual.translation
                 adapter.sourceColor = displaySourceColor
@@ -974,28 +932,21 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 adapterTranslationColor = displayTranslationColor
                 adapterHintColor = colors.hint
                 adapterTranslation = effectiveTranslation
-                if (expanded) {
-                    when {
-                        state.following -> scrollToEnd()
-                        jumpToAnchor != null -> scrollToSeq(jumpToAnchor, 0)
-                        !state.following && previous?.expanded != true -> scrollToSeq(state.anchorSeq, 0)
-                        preserveSeq != null -> {
-                            val restored = scrollToSeq(preserveSeq, preserveOffset)
-                            if (!restored) scrollToSeq(state.anchorSeq, 0)
-                        }
-                        previous?.anchorSeq == null && state.anchorSeq != null -> scrollToSeq(state.anchorSeq, 0)
-                        else -> Unit
+                when {
+                    state.following -> scrollToEnd()
+                    jumpToAnchor != null -> scrollToSeq(jumpToAnchor, 0)
+                    previous?.expanded != true -> scrollToSeq(state.anchorSeq, 0)
+                    preserveSeq != null -> {
+                        val restored = scrollToSeq(preserveSeq, preserveOffset)
+                        if (!restored) scrollToSeq(state.anchorSeq, 0)
                     }
+                    previous.anchorSeq == null && state.anchorSeq != null -> scrollToSeq(state.anchorSeq, 0)
+                    else -> Unit
                 }
-            } else if (!expanded && adapter.liveEntry != null) {
-                adapter.liveEntry = null
-                adapter.notifyDataSetChanged()
-            } else if (expanded) {
-                if (previous?.expanded != true || (state.following && previous.following == false)) {
-                    if (state.following) scrollToEnd() else scrollToSeq(state.anchorSeq, 0)
-                }
+            } else if (previous?.expanded != true || (state.following && !previous.following)) {
+                if (state.following) scrollToEnd() else scrollToSeq(state.anchorSeq, 0)
             }
-            updateTextViews(state, expanded)
+            updateTextViews(state, true)
         }
 
         private fun setCompactViewportWidth(width: Int) {
@@ -1007,20 +958,26 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         }
 
         private fun updateTextViews(state: OverlayReadState, expanded: Boolean) {
-            val entries = adapter.entries
             if (expanded) {
-                headerTitle.text = when {
-                    state.following -> state.notice?.let { "实时字幕 · $it" } ?: "实时字幕"
+                val current = adapter.partial ?: adapter.liveEntry
+                val title = when {
+                    state.following -> state.notice ?: if (!state.translationEnabled || !state.showTranslation) "仅原文"
+                        else current?.let { direction(it.original) } ?: "实时字幕"
                     else -> CaptionPresentation.readingStatus(false, state.unreadFinals, state.notice)
                         ?: "回看"
                 }
+                if (headerTitle.text != title) headerTitle.text = title
+                headerMove.visibility = if (style.moveMode == OverlaySettings.BUTTON) View.VISIBLE else View.GONE
+                headerMove.setFace(OverlayControlPolicy.operationSymbol(ButtonKind.MOVE, moveFixed),
+                    colors.chipBg, colors.controlText, if (style.visual.glass) colors.stroke else null, dp(1).toFloat())
+                headerMove.contentDescription = OverlayControlPolicy.operationDescription(ButtonKind.MOVE, true, moveFixed)
                 headerReturn.visibility = if (state.following) View.GONE else View.VISIBLE
                 headerToggle.visibility = if (state.translationEnabled) View.VISIBLE else View.GONE
-                headerToggle.text = if (state.showTranslation) "原文+译文" else "仅原文"
-                headerToggle.contentDescription = if (state.showTranslation) "隐藏译文，仅显示原文" else "显示原文和译文"
-                headerTitle.contentDescription = if (state.following) "实时字幕" else "回看，${state.unreadFinals} 条新字幕"
-                listView.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
-                listEmpty.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+                headerToggle.contentDescription =
+                    OverlayControlPolicy.headerDescription(HeaderAction.TRANSLATION, state.showTranslation)
+                headerTitle.contentDescription = title
+                listView.visibility = if (adapter.count == 0) View.GONE else View.VISIBLE
+                listEmpty.visibility = if (adapter.count == 0) View.VISIBLE else View.GONE
                 return
             }
             val showTranslation = state.showTranslation && state.translationEnabled
@@ -1034,11 +991,17 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 return
             }
             // 与首页共用选择器，只消费 observe 同一帧的 read；不再额外读取 history.snapshot()。
-            val lines = CaptionDisplaySelector.compact(
-                reader.frameRead(), state.following, state.showLivePartial, showTranslation
-            )
-            val items = lines.map { CompactCaptionItem(it.key, it.original, it.translation, it.draft) }
-            compactFlow.bind(items, sourceDisplay, translationDisplay, sourceTypeface, translationTypeface, showTranslation)
+            val read = reader.frameRead()
+            if (read.live !== boundLive || read.view !== boundList || boundFollowing != state.following ||
+                boundPartial != state.showLivePartial) {
+                val lines = CaptionDisplaySelector.compact(read, state.following, state.showLivePartial, showTranslation)
+                boundItems = lines.map { CompactCaptionItem(it.key, it.original, it.translation, it.draft) }
+                boundLive = read.live
+                boundList = read.view
+                boundFollowing = state.following
+                boundPartial = state.showLivePartial
+            }
+            compactFlow.bind(boundItems, sourceDisplay, translationDisplay, sourceTypeface, translationTypeface, showTranslation)
         }
 
         fun resetHorizontalReading() = compactFlow.returnLive()
@@ -1062,7 +1025,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
 
         private fun scrollToEnd() {
             val count = adapter.count
-            if (count > 0) listView.setSelectionFromTop(count - 1, 0)
+            if (count > 0) listView.setSelection(count - 1)
         }
 
         fun apply(
@@ -1073,21 +1036,31 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             captionHeight: Int
         ): Boolean {
             var ok = true
-            // 主窗、状态块和每个独立按钮共用同一次计算出的实际 Alpha，
-            // 不在 Drawable 与 Window 两处重复乘透明度（含静默态）。
-            val effectiveAlpha = AdaptiveOverlaySizing.alpha(
+            // 静默/空态底板只降低自己的窗口 Alpha 并让出触摸；操作键与状态块各自绑定可见 Alpha，
+            // 不在 Drawable 与 Window 两处重复乘透明度。
+            val panelAlpha = AdaptiveOverlaySizing.alpha(
                 state.idleVisible, style.opacity / 100f, maxOpacity
             )
+            // 操作键是独立窗口：不随静默底板降到 0.10，始终取有字态可见 Alpha 并遵守系统触摸上限。
+            val controlAlpha = OverlayControlPolicy.operationAlpha(style.opacity / 100f, maxOpacity)
             if (state.mainVisible || state.idleVisible) {
                 val params = mainParams ?: overlayParams(captionWidth, captionHeight).also { mainParams = it }
                 params.width = captionWidth
                 params.height = captionHeight
                 params.x = frame.caption.left - display.bounds.left
                 params.y = frame.caption.top - display.bounds.top
-                params.alpha = effectiveAlpha
+                params.alpha = panelAlpha
                 params.gravity = Gravity.TOP or Gravity.START
+                // 低透明底板不抢触摸：静默/空态主窗整体 NOT_TOUCHABLE；恢复有字或展开时立即清除。
+                val touchable = OverlayControlPolicy.panelAcceptsTouch(state.idleVisible)
+                params.flags = if (touchable) {
+                    params.flags and LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                } else {
+                    params.flags or LayoutParams.FLAG_NOT_TOUCHABLE
+                }
                 val dirty = !mainAttached || lastMainWidth != params.width || lastMainHeight != params.height ||
-                    lastMainX != params.x || lastMainY != params.y || lastMainAlpha != params.alpha
+                    lastMainX != params.x || lastMainY != params.y || lastMainAlpha != params.alpha ||
+                    lastMainTouchable != touchable
                 if (!mainAttached) {
                     try {
                         manager.addView(root, params)
@@ -1111,6 +1084,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                     lastMainX = params.x
                     lastMainY = params.y
                     lastMainAlpha = params.alpha
+                    lastMainTouchable = touchable
                 }
                 if (Build.VERSION.SDK_INT < 30 && mainAttached) root.requestApplyInsets()
             } else if (mainAttached) {
@@ -1126,6 +1100,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 lastMainX = Int.MIN_VALUE
                 lastMainY = Int.MIN_VALUE
                 lastMainAlpha = Float.NaN
+                lastMainTouchable = true
             }
             if (!ok) return false
             val desired = frame.buttons.associateBy { it.kind }
@@ -1133,7 +1108,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             for (kind in stale) buttons.remove(kind)?.remove()
             for (slot in frame.buttons) {
                 val button = buttons.getOrPut(slot.kind) { OverlayControlWindow(slot.kind) }
-                if (!button.apply(slot, state, display, effectiveAlpha)) {
+                if (!button.apply(slot, state, display, controlAlpha)) {
                     ok = false
                     break
                 }
@@ -1144,10 +1119,11 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             return ok
         }
 
+        /**
+         * 与真实绘制共用同一套策略：操作键返回 ControlSymbol 的符号文本与中文说明
+         * （符号只用作 labelFor 的文本标签，按键形状由 Canvas 按同一枚举绘制）；状态提示返回状态文字。
+         */
         fun labelFor(kind: ButtonKind, state: OverlayReadState): Pair<String, String> = when (kind) {
-            ButtonKind.MOVE -> if (moveFixed) "固定" to "字幕位置固定，点按切换为移动" else "移动" to "字幕位置可移动，点按切换为固定"
-            ButtonKind.EXPAND -> if (reader.expanded) "收起" to "收起字幕历史" else "放大" to "放大字幕并查看历史"
-            ButtonKind.RETURN_LIVE -> "回到实时" to "回到实时字幕并清除未读"
             ButtonKind.READ_STATUS -> {
                 val label = CaptionPresentation.statusControlLabel(
                     state.following, state.unreadFinals, state.notice, statusCompact
@@ -1157,6 +1133,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 ) ?: "实时字幕"
                 label to full
             }
+            else -> OverlayControlPolicy.operationSymbol(kind, moveFixed).symbol to
+                OverlayControlPolicy.operationDescription(kind, state.expanded, moveFixed)
         }
 
         private fun measureLabelWidth(label: String): Int {
@@ -1192,8 +1170,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                             2 * controlHorizontalPaddingPx
                         ControlSpec(kind, measured.coerceAtLeast(dp(34)), visualPx)
                     } else {
-                        val measured = measureLabelWidth(label) + 2 * controlHorizontalPaddingPx
-                        ControlSpec(kind, maxOf(touchPx, measured), touchPx)
+                        // 透明触区 48dp，实际键面由 OverlaySymbolButton 居中绘制。
+                        OverlayControlPolicy.operationSpec(kind, touchPx)
                     }
                 }
             } finally {
@@ -1202,14 +1180,18 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         }
 
         /**
-         * 与 EXPAND/MOVE 同级的独立 WindowManager 小窗。可点击键有至少 48dp 透明触区，
-         * 内部是独立圆角矩形；只读回看状态块设 FLAG_NOT_TOUCHABLE、不注册点击。
+         * 与 EXPAND/MOVE 同级的独立 WindowManager 小窗。可点击键是约 48dp 的透明方形触区 +
+         * 居中圆角矩形符号键（⇅ ◬ ◯ ↩），每次状态变化都重新绑定字形并重绘；
+         * 只读回看状态块仍是不可点的文字块（FLAG_NOT_TOUCHABLE、不注册点击）。
          */
         private inner class OverlayControlWindow(private val kind: ButtonKind) {
-            private val buttonRoot = FrameLayout(ui)
-            private val block = TextView(ui)
+            private val clickable = OverlayControlPolicy.isOperation(kind)
+            private val symbolButton: OverlaySymbolButton? = if (clickable) OverlaySymbolButton(ui) else null
+            private val statusRoot: FrameLayout? = if (clickable) null else FrameLayout(ui)
+            private val statusBlock: TextView? = if (clickable) null else TextView(ui)
+            private val buttonRoot: View = symbolButton ?: statusRoot!!
             private val params = overlayParams(touchPx, touchPx).apply {
-                if (kind == ButtonKind.READ_STATUS) {
+                if (!clickable) {
                     flags = flags or LayoutParams.FLAG_NOT_TOUCHABLE
                 }
             }
@@ -1225,59 +1207,80 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             private var lastControlText = -1
 
             init {
-                val clickable = kind != ButtonKind.READ_STATUS
-                buttonRoot.isClickable = clickable
-                buttonRoot.isFocusable = clickable
-                buttonRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-                buttonRoot.setBackgroundColor(Color.TRANSPARENT)
-                block.gravity = Gravity.CENTER
-                block.setTextColor(if (clickable) SOURCE_WHITE else HINT_COLOR)
-                block.textSize = CONTROL_FONT_SP
-                block.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                block.includeFontPadding = false
-                block.isSingleLine = true
-                block.setPadding(controlHorizontalPaddingPx, 0, controlHorizontalPaddingPx, 0)
-                block.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                block.background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(CONTROL_CORNER_DP).toFloat()
-                    setColor(DARK_PANEL)
-                    // 与主窗使用同一背景工厂参数：无绿色实心、无描边、无独立阴影。
-                }
-                buttonRoot.addView(block, FrameLayout.LayoutParams(visualPx, visualPx, Gravity.CENTER))
                 if (clickable) {
-                    buttonRoot.setOnClickListener { onRoundButton(kind) }
+                    symbolButton!!.setOnClickListener { onControlButton(kind) }
+                } else {
+                    val root = statusRoot!!
+                    root.isClickable = false
+                    root.isFocusable = false
+                    root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    root.setBackgroundColor(Color.TRANSPARENT)
+                    val block = statusBlock!!
+                    block.gravity = Gravity.CENTER
+                    block.setTextColor(HINT_COLOR)
+                    block.textSize = CONTROL_FONT_SP
+                    block.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    block.includeFontPadding = false
+                    block.isSingleLine = true
+                    block.setPadding(controlHorizontalPaddingPx, 0, controlHorizontalPaddingPx, 0)
+                    block.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    block.background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(CONTROL_CORNER_DP).toFloat()
+                        setColor(DARK_PANEL)
+                        // 与主窗使用同一背景工厂参数：无绿色实心、无描边、无独立阴影。
+                    }
+                    root.addView(block, FrameLayout.LayoutParams(visualPx, visualPx, Gravity.CENTER))
                 }
             }
 
             fun apply(slot: ButtonSlot, state: OverlayReadState, display: DisplayGeometry, alpha: Float): Boolean {
                 val (label, description) = labelFor(kind, state)
-                val textWidth = measureLabelWidth(label) + 2 * controlHorizontalPaddingPx
-                val visualWidth = maxOf(dp(34), textWidth)
-                val visualHeight = visualPx
-                if (block.text != label) block.text = label
-                block.textSize = CONTROL_FONT_SP
-                val textColor = if (kind == ButtonKind.READ_STATUS) colors.controlTextMuted else colors.controlText
-                if (lastControlText != textColor) {
-                    block.setTextColor(textColor)
-                    lastControlText = textColor
-                }
-                val bg = colors.controlBg
-                val stroke = if (style.visual.glass) colors.stroke else bg
-                if (lastControlBg != bg || lastControlStroke != stroke) {
-                    block.background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(if (style.visual.glass) 14 else CONTROL_CORNER_DP).toFloat()
-                        setColor(bg)
-                        if (style.visual.glass) setStroke(dp(1), stroke)
+                val visualWidth: Int
+                val visualHeight: Int
+                val symbol = symbolButton
+                if (symbol != null) {
+                    visualWidth = slot.rect.width
+                    visualHeight = slot.rect.height
+                    // 每帧重新绑定：固定↔移动、展开↔收起、主题色与玻璃描边变化都会立即重绘。
+                    symbol.setFace(
+                        symbol = OverlayControlPolicy.operationSymbol(kind, moveFixed),
+                        faceColor = colors.controlBg,
+                        symbolColor = colors.controlText,
+                        rimColor = if (style.visual.glass) colors.stroke else null,
+                        rimWidthPx = if (style.visual.glass) dp(1).toFloat() else 0f
+                    )
+                    symbol.contentDescription = description
+                } else {
+                    val root = statusRoot!!
+                    val block = statusBlock!!
+                    val textWidth = measureLabelWidth(label) + 2 * controlHorizontalPaddingPx
+                    visualWidth = maxOf(dp(34), textWidth)
+                    visualHeight = visualPx
+                    if (block.text != label) block.text = label
+                    block.textSize = CONTROL_FONT_SP
+                    val textColor = colors.controlTextMuted
+                    if (lastControlText != textColor) {
+                        block.setTextColor(textColor)
+                        lastControlText = textColor
                     }
-                    lastControlBg = bg
-                    lastControlStroke = stroke
+                    val bg = colors.controlBg
+                    val stroke = if (style.visual.glass) colors.stroke else bg
+                    if (lastControlBg != bg || lastControlStroke != stroke) {
+                        block.background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(if (style.visual.glass) 14 else CONTROL_CORNER_DP).toFloat()
+                            setColor(bg)
+                            if (style.visual.glass) setStroke(dp(1), stroke)
+                        }
+                        lastControlBg = bg
+                        lastControlStroke = stroke
+                    }
+                    if (block.layoutParams.width != visualWidth || block.layoutParams.height != visualHeight) {
+                        block.layoutParams = FrameLayout.LayoutParams(visualWidth, visualHeight, Gravity.CENTER)
+                    }
+                    root.contentDescription = description
                 }
-                if (block.layoutParams.width != visualWidth || block.layoutParams.height != visualHeight) {
-                    block.layoutParams = FrameLayout.LayoutParams(visualWidth, visualHeight, Gravity.CENTER)
-                }
-                buttonRoot.contentDescription = description
                 params.width = slot.rect.width
                 params.height = slot.rect.height
                 params.x = slot.rect.left - display.bounds.left
@@ -1349,6 +1352,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
         private inner class CaptionAdapter : BaseAdapter() {
             var entries: List<CaptionEntry> = emptyList()
             var liveEntry: CaptionEntry? = null
+            var partial: CaptionEntry? = null
+            var focusSeq: Long? = null
             var sourceStyle: CaptionTextStyle = CaptionTextStyle.sourceDefault
             var translationStyle: CaptionTextStyle = CaptionTextStyle.translationDefault
             var sourceColor: Int = CaptionTextStyle.SOURCE_DEFAULT
@@ -1356,8 +1361,9 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             var hintColor: Int = HINT_COLOR
             var showTranslation: Boolean = false
 
-            override fun getCount(): Int = entries.size
+            override fun getCount(): Int = entries.size + if (partial != null) 1 else 0
             private fun entryAt(position: Int): CaptionEntry {
+                if (position == entries.size) return checkNotNull(partial)
                 val base = entries[position]
                 return liveEntry?.takeIf { it.seq == base.seq } ?: base
             }
@@ -1382,6 +1388,8 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
                 setPadding(dp(2), dp(6), dp(2), dp(8))
                 original.setTextColor(adapter.sourceColor)
                 original.setTextSize(adapter.sourceStyle.fontSp.toFloat())
+                original.includeFontPadding = false
+                translation.includeFontPadding = false
                 original.typeface = sourceTypeface
                 original.setLineSpacing(dp(2).toFloat(), 1f)
                 translation.setTextColor(adapter.translationColor)
@@ -1396,6 +1404,7 @@ internal class SubtitleOverlay(context: Context, private val history: CaptionHis
             }
 
             fun bind(entry: CaptionEntry) {
+                alpha = if (entry.seq == adapter.focusSeq) 1f else 0.64f
                 original.text = entry.original
                 original.textSize = adapter.sourceStyle.fontSp.toFloat()
                 original.setTextColor(adapter.sourceColor)

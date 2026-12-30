@@ -626,11 +626,216 @@ private fun transcriptTests() {
     }
 }
 
+private fun alpha3SizeTests() {
+    test("A3-SIZE-01 默认与旧偏好兼容：heightProgress 缺省为 null、存在才夹取，宽度/旧高度上限/静默不变") {
+        val defaults = OverlayVisualStyle.defaults
+        expect(null, defaults.heightProgress, "new height progress unset by default")
+        expect(100, defaults.widthPercent, "width default unchanged")
+        expect(100, defaults.heightPercent, "legacy height percent default unchanged")
+        expect(null, OverlayStyleRules.decodeHeightProgress(false, 9999), "absent preference keeps legacy adaptive")
+        expect(0, OverlayStyleRules.decodeHeightProgress(true, -50), "present preference clamps low")
+        expect(1000, OverlayStyleRules.decodeHeightProgress(true, 9999), "present preference clamps high")
+        expect(0, OverlayStyleRules.decodeHeightProgress(true, 0), "zero is explicit minimum, not unset")
+        expect(500, OverlayStyleRules.decodeHeightProgress(true, 500), "in-range preference kept")
+        val both = OverlayStyleRules.normalize(
+            OverlayVisualStyle(heightPercent = 60, widthPercent = 75, heightProgress = 2222)
+        )
+        expect(60, both.heightPercent, "legacy percent preserved alongside new progress")
+        expect(75, both.widthPercent, "width unchanged alongside new progress")
+        expect(1000, both.heightProgress, "normalized progress clamped high")
+        expect(null, OverlayStyleRules.normalize(OverlayVisualStyle()).heightProgress, "normalize keeps unset null")
+        val portrait = ScreenRect(0, 0, 1264, 2780)
+        val landscape = ScreenRect(0, 0, 2780, 1264)
+        expect(695, AdaptiveOverlaySizing.heightLimit(portrait, 100), "legacy portrait cap unchanged")
+        expect(190, AdaptiveOverlaySizing.heightLimit(landscape, 60), "legacy landscape scaled cap unchanged")
+        expect(417, AdaptiveOverlaySizing.activeHeight(portrait, portrait, 2000, 22, 64, 60),
+            "legacy adaptive height cap unchanged without progress")
+        expect(1564, AdaptiveOverlaySizing.widthLimit(3000, 75), "width limit unchanged")
+        expect(100, AdaptiveOverlaySizing.idle(portrait, portrait, 100, 100).height, "idle small panel unchanged")
+        expect(64, AdaptiveOverlaySizing.idle(portrait, portrait, 50, 50).height, "legacy scaled idle floor unchanged")
+    }
+
+    test("A3-SIZE-02 高度范围与连续插值：横竖屏从当前字体所需高度到 min(安全区, 屏高/2)，端点/中点/回映射") {
+        val portraitBounds = ScreenRect(0, 0, 1264, 2780)
+        val portraitSafe = ScreenRect(0, 80, 1264, 2680)
+        val requiredViewport = AdaptiveOverlaySizing.requiredViewportHeight(50f, 46f, true, 7f, 12f)
+        expect(115, requiredViewport, "measured two-line viewport requirement")
+        val portraitRange = AdaptiveOverlaySizing.heightRange(portraitBounds, portraitSafe, requiredViewport, 24)
+        expect(139, portraitRange.minimum, "minimum = two-line requirement + window vertical padding")
+        expect(1390, portraitRange.maximum, "maximum = min(safe height 2600, half of 2780)")
+        expect(139, AdaptiveOverlaySizing.resolveHeight(0, portraitRange), "progress 0 = content-required height")
+        expect(1390, AdaptiveOverlaySizing.resolveHeight(1000, portraitRange), "progress 1000 = half-screen limit")
+        expect(139, AdaptiveOverlaySizing.resolveHeight(-50, portraitRange), "progress below range clamps to minimum")
+        expect(1390, AdaptiveOverlaySizing.resolveHeight(9999, portraitRange), "progress above range clamps to maximum")
+        expect(765, AdaptiveOverlaySizing.resolveHeight(500, portraitRange), "progress 500 = midpoint rounded")
+        val span = portraitRange.span
+        var previous = -1
+        for (p in 0..AdaptiveOverlaySizing.HEIGHT_PROGRESS_MAX) {
+            val expected = portraitRange.minimum + ((span.toLong() * p + 500L) / 1000L).toInt()
+            val actual = AdaptiveOverlaySizing.resolveHeight(p, portraitRange)
+            expect(expected, actual, "linear interpolation at $p")
+            check(actual >= previous, "progress must be monotonic at $p")
+            if (previous >= 0) check(actual - previous <= 2, "no coarse jump between adjacent progress values at $p")
+            previous = actual
+        }
+        expect(0, AdaptiveOverlaySizing.progressForHeight(portraitRange.minimum - 100, portraitRange),
+            "height below range maps to 0")
+        expect(1000, AdaptiveOverlaySizing.progressForHeight(portraitRange.maximum + 100, portraitRange),
+            "height above range maps to 1000")
+        for (p in listOf(0, 1, 250, 333, 500, 750, 999, 1000)) {
+            val roundTrip = AdaptiveOverlaySizing.progressForHeight(
+                AdaptiveOverlaySizing.resolveHeight(p, portraitRange), portraitRange
+            )
+            check(kotlin.math.abs(roundTrip - p) <= 1, "progress round-trip at $p: $roundTrip")
+        }
+        val landscapeBounds = ScreenRect(0, 0, 2780, 1264)
+        val landscapeSafe = ScreenRect(0, 60, 2780, 1184)
+        val landscapeRange = AdaptiveOverlaySizing.heightRange(landscapeBounds, landscapeSafe, requiredViewport, 24)
+        expect(139, landscapeRange.minimum, "landscape minimum uses the same measured requirement")
+        expect(632, landscapeRange.maximum, "landscape half = 632")
+        expect(316, AdaptiveOverlaySizing.heightLimit(landscapeBounds, 100), "legacy landscape cap remains 316")
+        check(landscapeRange.maximum > AdaptiveOverlaySizing.heightLimit(landscapeBounds, 100),
+            "new landscape range exceeds the old fixed cap")
+        expect(632, AdaptiveOverlaySizing.resolveHeight(1000, landscapeRange), "landscape endpoint reaches half height")
+        expect(386, AdaptiveOverlaySizing.resolveHeight(500, landscapeRange), "landscape midpoint rounded")
+    }
+
+    test("A3-SIZE-03 字体实测行高、行距和内边距：双语为两行，仅原文减一行且不留空行") {
+        val both = AdaptiveOverlaySizing.requiredViewportHeight(50f, 46f, true, 7f, 12f)
+        val sourceOnly = AdaptiveOverlaySizing.requiredViewportHeight(50f, 46f, false, 7f, 12f)
+        expect(115, both, "source 50 + translation 46 + gap 7 + inset 12")
+        expect(62, sourceOnly, "source 50 + inset 12; hidden translation adds nothing")
+        expect(53, both - sourceOnly, "bilingual adds translation line plus line gap")
+        val largerSource = AdaptiveOverlaySizing.requiredViewportHeight(64f, 46f, true, 7f, 12f)
+        val largerTranslation = AdaptiveOverlaySizing.requiredViewportHeight(50f, 60f, true, 7f, 12f)
+        check(largerSource > both && largerTranslation > both, "either font size changes measured requirement")
+        val bounds = ScreenRect(0, 0, 1264, 2780)
+        val safe = ScreenRect(0, 80, 1264, 2680)
+        val bilingualRange = AdaptiveOverlaySizing.heightRange(bounds, safe, both, 24)
+        val sourceOnlyRange = AdaptiveOverlaySizing.heightRange(bounds, safe, sourceOnly, 24)
+        val largerRange = AdaptiveOverlaySizing.heightRange(bounds, safe, largerSource, 24)
+        expect(139, bilingualRange.minimum, "two lines + window vertical padding")
+        expect(86, sourceOnlyRange.minimum, "source-only minimum drops one line")
+        expect(153, largerRange.minimum, "larger source font raises minimum")
+        check(sourceOnlyRange.minimum < bilingualRange.minimum && bilingualRange.minimum < largerRange.minimum,
+            "minimum follows measured font size and translation visibility")
+        expect(1390, sourceOnlyRange.maximum, "hiding translation does not change maximum")
+        check(largerRange.minimum >= largerSource + 24, "font growth raises lower bound")
+        val tight = AdaptiveOverlaySizing.heightRange(bounds, safe, both, 0)
+        expect(115, tight.minimum, "without window padding the measured viewport is the minimum")
+        expect(1390, tight.maximum, "padding never changes the upper bound")
+    }
+
+    test("A3-SIZE-04 极小屏与安全区：下限不得超过上限，先取安全区/半屏极限，进度不再撑破屏幕") {
+        val bounds = ScreenRect(0, 0, 1264, 2780)
+        val tinySafe = ScreenRect(0, 0, 1264, 80)
+        val tiny = AdaptiveOverlaySizing.heightRange(bounds, tinySafe, 115, 24)
+        expect(80, tiny.minimum, "tiny safe height clamps required height down")
+        expect(80, tiny.maximum, "tiny safe height is the upper bound")
+        expect(0, tiny.span, "no room for a range in an extreme window")
+        for (p in listOf(0, 1, 500, 999, 1000)) {
+            expect(80, AdaptiveOverlaySizing.resolveHeight(p, tiny), "tiny window stays at safe limit for $p")
+        }
+        expect(0, AdaptiveOverlaySizing.progressForHeight(80, tiny), "zero span maps to 0")
+        val shortHalf = AdaptiveOverlaySizing.heightRange(
+            ScreenRect(0, 0, 1264, 400), ScreenRect(0, 0, 1264, 300), 115, 24
+        )
+        expect(200, shortHalf.maximum, "half of window height 400 wins over larger safe 300")
+        expect(139, shortHalf.minimum, "required height fits below half window")
+        val halfTight = AdaptiveOverlaySizing.heightRange(
+            ScreenRect(0, 0, 1264, 200), ScreenRect(0, 0, 1264, 200), 115, 24
+        )
+        expect(100, halfTight.minimum, "required height clamps to half window")
+        expect(100, halfTight.maximum, "half window is also the upper bound")
+        val onePixel = AdaptiveOverlaySizing.heightRange(
+            ScreenRect(0, 0, 100, 1), ScreenRect(0, 0, 100, 1), 50, 0
+        )
+        expect(1, onePixel.maximum, "half of one pixel still keeps at least one pixel")
+        expect(1, onePixel.minimum, "tiny bounds clamp minimum to one")
+        val landscapeBounds = ScreenRect(0, 0, 2780, 1264)
+        val landscapeSafe = ScreenRect(0, 60, 2780, 360)
+        val landscapeRange = AdaptiveOverlaySizing.heightRange(landscapeBounds, landscapeSafe, 115, 24)
+        expect(139, landscapeRange.minimum, "required height still fits in 300px safe area")
+        expect(300, landscapeRange.maximum, "safe height 300 is below half 632")
+        val hugePadding = AdaptiveOverlaySizing.heightRange(bounds, ScreenRect(0, 0, 1264, 600), 115, 2000)
+        expect(600, hugePadding.minimum, "huge padding clamps lower bound to available limit")
+        expect(600, hugePadding.maximum, "huge padding cannot exceed available limit")
+        for (safeHeight in listOf(1, 64, 80, 139, 500, 2600)) {
+            val range = AdaptiveOverlaySizing.heightRange(bounds, ScreenRect(0, 0, 1264, safeHeight), 115, 24)
+            check(range.maximum <= minOf(safeHeight, 1390), "maximum exceeds safe/half at $safeHeight")
+            check(range.minimum in 1..range.maximum, "invalid range at $safeHeight")
+        }
+    }
+
+    test("A3-SIZE-05 自选高度仅为上限，超长句完整文本仍能横向回看") {
+        val bounds = ScreenRect(0, 0, 1264, 2780)
+        val safe = ScreenRect(0, 80, 1264, 2680)
+        val range = AdaptiveOverlaySizing.heightRange(bounds, safe, 115, 24)
+        val chosenWindow = AdaptiveOverlaySizing.resolveHeight(300, range)
+        expect(514, chosenWindow, "chosen explicit window height")
+        val viewport = chosenWindow - 24
+        val spacing = StripSpacing(3, 10, 22)
+        expect(56, spacing.fit(listOf(50), emptyList(), chosenWindow).height, "short line is not stretched")
+        val tooLong = spacing.fit(List(24) { 50 }, List(12) { 50 }, chosenWindow)
+        expect(StripRows(4, 3, 464), tooLong, "whole rows at the tail, both languages remain readable")
+        val state = CompactViewportState(viewport.toFloat(), 12f)
+        state.update(listOf(CompactBlock("long", 3200f, 2800f), CompactBlock("next", 600f, 500f)))
+        val maximumBefore = state.maximum
+        check(maximumBefore > 0f, "long sentence needs horizontal travel")
+        check(state.following, "starts following")
+        state.beginUserScroll()
+        state.scrollBy(240f)
+        check(!state.following, "manual review stops following")
+        check(state.offset < maximumBefore, "scroll returns to earlier text")
+        check(state.placements().isNotEmpty(), "earlier text is placed for review")
+        state.update(listOf(
+            CompactBlock("long", 3200f, 2800f),
+            CompactBlock("next", 600f, 500f),
+            CompactBlock("new", 400f, 300f)
+        ))
+        check(!state.following, "new final does not steal manual review")
+        check(state.offset >= 0f && state.offset <= state.maximum, "anchor stays in range")
+        check(state.maximum >= maximumBefore, "long sentence remains scrollable after update")
+        state.returnLive()
+        check(state.following, "return live restores following")
+        near(state.maximum, state.offset, 0.001f, "return live at tail")
+    }
+
+    test("A3-SIZE-06 显式进度与旧偏好共存：新范围优先于旧高度上限，0 是合法最小值，静默和宽度独立") {
+        val bounds = ScreenRect(0, 0, 1264, 2780)
+        val safe = ScreenRect(0, 80, 1264, 2680)
+        val legacyPercent = 50
+        val legacyCap = AdaptiveOverlaySizing.heightLimit(bounds, legacyPercent)
+        expect(348, legacyCap, "old 50% portrait cap unchanged")
+        val range = AdaptiveOverlaySizing.heightRange(bounds, safe, 115, 24)
+        val style = OverlayStyleRules.normalize(
+            OverlayVisualStyle(widthPercent = 75, heightPercent = legacyPercent, heightProgress = 900)
+        )
+        expect(legacyPercent, style.heightPercent, "legacy percent kept for idle/backward compatibility")
+        expect(900, style.heightProgress, "explicit progress kept")
+        val explicitHeight = AdaptiveOverlaySizing.resolveHeight(style.heightProgress!!, range)
+        expect(1265, explicitHeight, "explicit 900 progress resolves from the new range")
+        check(explicitHeight > legacyCap, "explicit progress ignores old 50% height cap")
+        check(explicitHeight <= range.maximum, "explicit height within half-screen/safe")
+        val zero = AdaptiveOverlaySizing.resolveHeight(0, range)
+        expect(range.minimum, zero, "explicit zero resolves to current content minimum")
+        check(zero < legacyCap, "explicit zero is distinct from legacy 50% cap")
+        expect(null, OverlayStyleRules.normalize(OverlayVisualStyle(heightPercent = 50)).heightProgress,
+            "absent progress keeps adaptive behavior")
+        val idle = AdaptiveOverlaySizing.idle(safe, bounds, style.widthPercent, style.heightPercent)
+        expect(64, idle.height, "idle plate stays small 64px even with explicit tall main height")
+        expect(0.10f, idle.alpha, "idle alpha unchanged")
+        check(explicitHeight > idle.height, "main explicit height does not change idle small plate")
+        expect(1564, AdaptiveOverlaySizing.widthLimit(3000, style.widthPercent), "width preference independent of heightProgress")
+    }
+}
+
 fun main() {
     languageTests()
     hotSwitchTests()
     styleTests()
     logTests()
     transcriptTests()
+    alpha3SizeTests()
     finishTests("alpha2-logic")
 }

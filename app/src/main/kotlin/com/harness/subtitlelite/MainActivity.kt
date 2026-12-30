@@ -55,7 +55,8 @@ class MainActivity : Activity() {
         const val KEY_MODEL_PICKER_PENDING = "modelPickerPending"
         const val EXPORT_HINT = "仅在手动保存时写入应用私有目录，每次覆盖上一份。"
         val exportingLog = AtomicBoolean(false)
-        val importingModel = AtomicBoolean(false)
+        // 与模型中心共用同一把模型忙锁：下载、手动导入、移除期间首页也禁止采集并自动刷新。
+        val importingModel = ExtraModels.busy
         @Volatile var modelImportMessage = ""
     }
 
@@ -120,6 +121,7 @@ class MainActivity : Activity() {
     private var modelPickerPending = false
     private var localMessage = ""
     private var modelPresent = false
+    private var modelStorageError = ""
     private var wasImporting = false
     private var notificationsReady = false
     private var overlayReady = false
@@ -251,7 +253,7 @@ class MainActivity : Activity() {
             startActivity(Intent(this, TranslationSettingsActivity::class.java))
         }
         addText(options, "只看原文可关闭翻译。云端翻译默认只发送定稿文字；只有单独勾选“允许云端预译未定稿片段”并确认后才会发送临时原文，均不上传音频。", 13, 4)
-        addText(options, "悬浮条可长按拖动；横滑连续滚读原译双行，可停在任意字词，也可跨句回看。放大后显示本次识别会话的译文列表，最多保留 200 段，停止即清空。", 13, 4)
+        addText(options, "字幕按句分行，译文到达后才显示。长按可拖动，横滑可跨句回看。点 ⇅ 展开本次会话，最多保留 200 段，停止后关闭浮窗。", 13, 4)
         divider(options)
         val display = row(options, 8)
         overlaySwitch = Switch(this).apply {
@@ -273,17 +275,14 @@ class MainActivity : Activity() {
         }
         overlayStyle = addButton(display, "字幕样式", 0, ::editStyle)
         overlayStatus = addText(options, "", 13, 4)
-        addButton(options, "运行日志与会话记录（最近 5 份）", 8) {
-            startActivity(Intent(this, LogsActivity::class.java))
-        }
+        addButton(options, "运行日志", 8) { startActivity(LogsActivity.logsIntent(this)) }
+        addButton(options, "会话记录", 0) { startActivity(LogsActivity.transcriptsIntent(this)) }
 
         val models = section(panel, 12)
         addText(models, "本机模型", 17, 0, ink, true)
         modelStatus = addText(models, "", 14, 6)
         importModel = addButton(models, "导入识别模型 ZIP", 10, ::requestModelImport)
-        modelCenter = addButton(models, "模型管理 · 离线翻译与句末精修", 8) {
-            startActivity(Intent(this, ModelCenterActivity::class.java))
-        }
+        modelCenter = addButton(models, "模型中心 · 下载或导入", 8, ::openModelCenter)
 
         val access = section(panel, 12)
         addText(access, "权限与使用提示", 17, 0, ink, true)
@@ -359,9 +358,11 @@ class MainActivity : Activity() {
         val position = arrayOf("顶部", "居中", "底部")[style.position]
         val contents = if (style.showTranslation) "原文和可用译文" else "仅原文"
         val movement = if (style.moveMode == OverlaySettings.BUTTON) "悬浮按钮" else "长按字幕条"
+        val heightSummary = if (style.visual.heightProgress != null) "高度上限自选"
+            else if (style.visual.heightPercent == 100) "高度自动" else "高度自动（旧版上限 ${style.visual.heightPercent}%）"
         overlayStatus.text = when {
             floating -> "$position · 原文 ${style.visual.source.fontSp}sp / 译文 ${style.visual.translation.fontSp}sp" +
-                " · 尺寸 ${style.visual.widthPercent}%×${style.visual.heightPercent}% · 不透明度 ${style.opacity}% · $contents · $movement"
+                " · 宽度 ${style.visual.widthPercent}% · $heightSummary · 不透明度 ${style.opacity}% · $contents · $movement"
             style.enabled -> "悬浮窗未授权，当前仅在应用内显示。"
             else -> "仅在应用内显示。打开后可在其他应用上方看字幕。"
         }
@@ -370,10 +371,27 @@ class MainActivity : Activity() {
         notificationSettings.visibility = if (notificationsReady) View.GONE else View.VISIBLE
         appSettings.visibility = if (audio) View.GONE else View.VISIBLE
         translationSummary.text = TranslationSettings.summary(this)
-        // 只检查是否有目录。完整性需要读取约 200 MB，由服务在后台校验。
-        modelPresent = try { ModelPack.installedDir(this).isDirectory } catch (_: SecurityException) { false }
+        // 只检查结构（目录、固定成员名与长度）。完整性需要读取约 200 MB，由服务在后台校验。
+        // 首次初始化与旧目录迁移只是本地元数据操作；模型任务进行中不并发初始化。
+        if (!importingModel.get()) {
+            modelStorageError = try {
+                ModelStoragePolicy.initialize(filesDir)
+                ""
+            } catch (failure: IOException) {
+                failure.message ?: "模型目录初始化失败，请重试。"
+            } catch (failure: RuntimeException) {
+                "模型目录初始化失败，请重试。"
+            }
+        }
+        modelPresent = modelStorageError.isEmpty() && ModelPack.hasModel(this)
         wasImporting = importingModel.get()
         render()
+    }
+
+    /** 所有进入模型中心的入口都先清掉一次性导入提示，返回后按当前模型状态重新显示，避免旧文案压过新状态。 */
+    private fun openModelCenter() {
+        modelImportMessage = ""
+        startActivity(Intent(this, ModelCenterActivity::class.java))
     }
 
     private fun modeName(mode: Int): String = when (mode) {
@@ -486,11 +504,23 @@ class MainActivity : Activity() {
 
     private fun beginCapture(withRecognition: Boolean) {
         if (requestPending || modelPickerPending || CaptureService.state().busy) return
-        if (withRecognition && importingModel.get()) return
+        if (importingModel.get()) {
+            localMessage = "请等待模型下载、导入或移除完成后再开始采集。"
+            render()
+            return
+        }
+        if (withRecognition && modelStorageError.isNotEmpty()) {
+            AlertDialog.Builder(this).setTitle("模型目录尚未就绪")
+                .setMessage("模型目录初始化未完成：$modelStorageError\n已保留原模型文件。请打开模型中心查看并重试。")
+                .setPositiveButton("打开模型中心") { _, _ -> openModelCenter() }
+                .setNegativeButton("取消", null).show()
+            return
+        }
         if (withRecognition && !modelPresent) {
-            AlertDialog.Builder(this).setTitle("先导入中英识别模型")
-                .setMessage("请选择配套的识别模型 ZIP（约 200 MB），无需解压。仅检测播放器能否采音时，可使用下方的采集诊断。")
-                .setPositiveButton("选择 ZIP") { _, _ -> requestModelImport() }
+            AlertDialog.Builder(this).setTitle("先获取中英识别模型")
+                .setMessage("可在模型中心点按下载（约 200 MB，仅点击后联网并校验固定 SHA-256），或手动导入 v1.0.0 Release 的官方原始模型 ZIP。仅检测播放器能否采音时，可使用下方的采集诊断。")
+                .setPositiveButton("打开模型中心") { _, _ -> openModelCenter() }
+                .setNeutralButton("导入 ZIP") { _, _ -> requestModelImport() }
                 .setNegativeButton("取消", null).show()
             return
         }
@@ -547,7 +577,7 @@ class MainActivity : Activity() {
     private fun promptOverlay(startAfter: Boolean) {
         val allowed = OverlaySettings.allowed(this)
         val dialog = AlertDialog.Builder(this).setTitle("在其他应用上方显示字幕？")
-            .setMessage("悬浮字幕可长按拖动，横滑可连续滚读原译双行、手动回看并跨句；放大后可滚动译文列表。仅字幕条和圆键区域接收触摸，触区外仍交给下层播放器；字幕历史只在本次识别会话内保留。" +
+            .setMessage("长按字幕条可拖动，横滑可回看完整原文和译文。点 ⇅ 展开本次会话，向上翻阅时新句不会抢走位置。浮窗和按钮触区外仍交给下层播放器。" +
                 if (allowed) "可随时从首页关闭。" else "请在系统设置中为 SubtitleLite 允许「显示在其他应用上层」，然后返回。")
             .setPositiveButton(if (allowed) "开启悬浮字幕" else "去授权") { _, _ ->
                 if (OverlaySettings.allowed(this)) {
@@ -653,7 +683,7 @@ class MainActivity : Activity() {
             resultCode != RESULT_OK || data == null -> localMessage = "系统投屏未授权，未开始采集。"
             !CaptureService.notificationsVisible(this) || !hasRecordPermission() ->
                 localMessage = "录音或通知权限已关闭，未开始采集。"
-            pendingRecognition && importingModel.get() -> localMessage = "请等待模型导入完成后重新开始识别。"
+            importingModel.get() -> localMessage = "请等待模型任务完成后再开始采集。"
             else -> {
                 localMessage = ""
                 CaptureService.requestStart(this, resultCode, data, pendingRecognition)
@@ -681,7 +711,7 @@ class MainActivity : Activity() {
 
     private fun importModelFrom(uri: Uri) {
         if (requestPending || CaptureService.state().busy || !importingModel.compareAndSet(false, true)) return
-        modelImportMessage = "正在导入并校验识别模型，可继续使用仅采集模式。"
+        modelImportMessage = "正在导入并校验识别模型，请稍候。"
         wasImporting = true
         render()
         val context = applicationContext
@@ -698,9 +728,10 @@ class MainActivity : Activity() {
                     false
                 }
                 modelImportMessage = if (existing) {
-                    "检测到已有模型，未覆盖。可开始识别，本应用会在启动时校验模型。"
+                    "检测到已有模型目录，未覆盖。若目录不完整，请在模型中心移除后重试；已安装的模型会在启动时校验。"
                 } else {
-                    "导入失败。请确认所选 ZIP 与本版匹配、文件可读且剩余空间充足。"
+                    failure.message?.takeIf { it.isNotBlank() }?.let { "导入失败：$it" }
+                        ?: "导入失败。请确认所选 ZIP 与本版匹配、文件可读且剩余空间充足。"
                 }
                 DebugLog.warn("asr.import_failed", if (existing) "reason=target_exists" else "reason=io_or_validation")
             } catch (failure: RuntimeException) {
@@ -784,32 +815,48 @@ class MainActivity : Activity() {
         var translationStyle = saved.visual.translation
         var widthPercent = saved.visual.widthPercent
         var heightPercent = saved.visual.heightPercent
+        var heightExplicit = saved.visual.heightProgress != null
+        var syncingHeightSlider = false
+        var refreshSizePreview: () -> Unit = {}
         var themeMode = saved.visual.themeMode
         var glass = saved.visual.glass
+        var lightStrips = saved.visual.lightStrips
         var boundaryProfile = saved.visual.boundaryProfile
         var dialog: AlertDialog? = null
         var readVisual: () -> OverlayVisualStyle? = { null }
         var saveAndDismiss: (OverlayVisualStyle) -> OverlaySettings? = { null }
+        var previewSourceTypeface: Typeface? = null
+        var previewSourceFontKey: String? = null
+        var previewTranslationTypeface: Typeface? = null
+        var previewTranslationFontKey: String? = null
 
         val previewSource = addText(body, "原文示例 Aa 你好", 18, 10, Color.WHITE)
         val previewTranslation = addText(body, "译文示例 Hello 你好", 18, 2, Color.WHITE)
         fun refreshPreview() {
             val c = ThemeRules.overlayColors(AppTheme.roles(this, themeMode), glass)
             val bg = c.contrastBase
+            val stripBg = if (lightStrips) OverlayCaptionMeasure.LIGHT_STRIP else bg
             previewSource.textSize = sourceStyle.fontSp.toFloat()
             previewSource.setTextColor(OverlayStyleRules.readable(sourceStyle.colorArgb, bg, 3.0))
-            previewSource.typeface = OverlayFonts.resolve(this, sourceStyle.fontKey)
-            previewSource.background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat(); setColor(bg)
+            if (previewSourceTypeface == null || previewSourceFontKey != sourceStyle.fontKey) {
+                previewSourceTypeface = OverlayFonts.resolve(this, sourceStyle.fontKey, regular = lightStrips)
+                previewSourceFontKey = sourceStyle.fontKey
             }
-            previewSource.setPadding(dp(10), dp(8), dp(10), dp(8))
+            previewSource.typeface = previewSourceTypeface
+            for (sample in listOf(previewSource, previewTranslation)) {
+                sample.includeFontPadding = false
+                sample.background = GradientDrawable().apply { cornerRadius = dp(7).toFloat(); setColor(stripBg) }
+                sample.setPadding(dp(7), dp(1), dp(7), dp(1))
+                sample.setShadowLayer(dp(1).toFloat(), 0f, dp(1) * 0.4f, 0xD0000000.toInt())
+            }
             previewTranslation.textSize = translationStyle.fontSp.toFloat()
             previewTranslation.setTextColor(OverlayStyleRules.readable(translationStyle.colorArgb, bg, 3.0))
-            previewTranslation.typeface = OverlayFonts.resolve(this, translationStyle.fontKey)
-            previewTranslation.background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat(); setColor(bg)
+            if (previewTranslationTypeface == null || previewTranslationFontKey != translationStyle.fontKey) {
+                previewTranslationTypeface = OverlayFonts.resolve(this, translationStyle.fontKey, regular = lightStrips)
+                previewTranslationFontKey = translationStyle.fontKey
             }
-            previewTranslation.setPadding(dp(10), dp(8), dp(10), dp(8))
+            previewTranslation.typeface = previewTranslationTypeface
+            refreshSizePreview()
         }
 
         fun slider(name: String, suffix: String, low: Int, high: Int, initial: Int, changed: (Int) -> Unit): SeekBar {
@@ -944,21 +991,80 @@ class MainActivity : Activity() {
             translationHex.setText(OverlayStyleRules.formatHexColor(color))
         }
 
-        // 可调浮窗尺寸：按 Alpha1 的自适应上限/静默底板的百分比缩放，安全区仍由几何层夹取。
+        val lightSwitch = Switch(this).apply {
+            text = "轻透字幕条（展开仍为深底）"
+            setTextColor(ink)
+            isChecked = lightStrips
+            minHeight = dp(48)
+            setOnCheckedChangeListener { _, checked ->
+                lightStrips = checked
+                previewSourceTypeface = null
+                previewTranslationTypeface = null
+                refreshPreview()
+            }
+        }
+        addView(body, lightSwitch, 8)
+        addButton(body, "套用轻透白字（原文、译文 16 sp）", 2) {
+            lightSwitch.isChecked = true
+            sourceFont.progress = 16
+            translationFont.progress = 16
+            sourceStyle = sourceStyle.copy(colorArgb = Color.WHITE)
+            translationStyle = translationStyle.copy(colorArgb = Color.WHITE)
+            sourceHex.setText("#FFFFFF")
+            translationHex.setText("#FFFFFF")
+            sourceSwatches(); translationSwatches(); refreshPreview()
+        }
+        addText(body, "浅色画面看不清时可关闭轻透字幕条。保存前可取消，原有自选字体不变。", 13, 2)
+
+        // 可调浮窗尺寸：宽度沿用旧百分比上限；高度从当前字幕字高到半屏（不超安全区）连续取值。
         addText(body, "浮窗尺寸", 16, 14, accent, true)
         val widthSlider = slider("浮窗宽度上限", "%", OverlayVisualStyle.MIN_PERCENT, OverlayVisualStyle.MAX_PERCENT, widthPercent) {
             widthPercent = it
         }
-        val heightSlider = slider("浮窗高度上限", "%", OverlayVisualStyle.MIN_PERCENT, OverlayVisualStyle.MAX_PERCENT, heightPercent) {
-            heightPercent = it
+        val heightLabel = addText(body, "浮窗高度上限", 14, 12, ink, true)
+        val heightSlider = SeekBar(this).apply {
+            contentDescription = "浮窗高度上限：左端为每种语言一行，右端为半屏，不超过安全区"
+            min = 0
+            max = AdaptiveOverlaySizing.HEIGHT_PROGRESS_MAX
+            progress = saved.visual.heightProgress ?: 0
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = progressTintList
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
+                    if (syncingHeightSlider) return
+                    if (user) heightExplicit = true
+                    refreshPreview()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+            })
         }
-        addButton(body, "重置推荐尺寸（宽高 100%）", 4) {
+        body.addView(heightSlider, MATCH_PARENT, dp(48))
+        val sizePreview = OverlaySizePreviewView(this)
+        val previewDisplay = OverlayPreviewDisplay.geometry(this)
+        val previewRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        previewRow.addView(sizePreview, LinearLayout.LayoutParams(dp(124), dp(150)))
+        val sizePreviewInfo = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        previewRow.addView(sizePreviewInfo, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+        })
+        addView(body, previewRow, 4)
+        addText(body, "只限制最大高度，不撑满。左端容纳原文和译文各一行，右端为半屏。实际字体较高时会为整行留足空间。超出时保留末行，横滑或展开可读全文。", 13, 2)
+        addButton(body, "重置推荐（宽度 100% · 高度自动）", 4) {
             widthPercent = 100
             heightPercent = 100
+            heightExplicit = false
             widthSlider.progress = 100
-            heightSlider.progress = 100
+            refreshPreview()
         }
-        addText(body, "100% 为 Alpha1 的推荐宽度/高度上限；缩小后仍按最新句真实字体宽度自适应，且受屏幕安全区约束。", 13, 2)
+        addText(body, "每行最多约 24 个汉字或 48 个半角字符，宽度不足时提前换行。句末另起一行，尽量保留完整单词。", 13, 2)
 
         val opacity = slider("不透明度", "%", OverlaySettings.MIN_OPACITY, OverlaySettings.MAX_OPACITY, saved.opacity) {}
         addText(body, "字幕位置", 14, 6, ink, true)
@@ -975,6 +1081,7 @@ class MainActivity : Activity() {
             if (index == saved.position) position.check(choice.id)
         }
         addView(body, position, 2)
+        position.setOnCheckedChangeListener { _, _ -> refreshPreview() }
         addText(body, "移动方式", 14, 10, ink, true)
         val movement = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         listOf("长按字幕条" to OverlaySettings.DIRECT, "悬浮按钮" to OverlaySettings.BUTTON).forEach { (name, mode) ->
@@ -989,15 +1096,61 @@ class MainActivity : Activity() {
             if (mode == saved.moveMode) movement.check(choice.id)
         }
         addView(body, movement, 2)
-        addText(body, "长按字幕条：长按成立后即可拖动。悬浮按钮：首次固定，点移动键可在移动与固定间切换；两种方式都有独立放大键。", 13, 2)
+        addText(body, "控制键：⇅ 放大/收起并回看上下文；◬ 当前位置已固定；◯ 当前位置可移动。长按字幕条可拖动；悬浮按钮下点 ◬/◯ 切换固定与移动。", 13, 2)
         val translated = Switch(this).apply {
             text = "新会话默认显示译文"
             setTextColor(ink)
             isChecked = saved.showTranslation
             minHeight = dp(48)
+            setOnCheckedChangeListener { _, _ -> refreshPreview() }
         }
         addView(body, translated, 6)
         addText(body, "运行时可在首页或放大后的浮窗标题切换显示；隐藏不改翻译、授权或已完成译文。", 13, 2)
+
+        // 只读当前样式/显示几何计算缩略图；预览与真实主窗共用 AdaptiveOverlaySizing/OverlayGeometry，
+        // 不写偏好、不要求悬浮窗授权，取消对话框不会落盘。
+        refreshSizePreview = {
+            val previewVisual = OverlayStyleRules.normalize(
+                OverlayVisualStyle(
+                    widthPercent = widthPercent,
+                    heightPercent = heightPercent,
+                    source = sourceStyle,
+                    translation = translationStyle,
+                    themeMode = themeMode,
+                    glass = glass,
+                    lightStrips = lightStrips,
+                    boundaryProfile = boundaryProfile,
+                    heightProgress = if (heightExplicit) heightSlider.progress else null
+                )
+            )
+            val positionIndex = position.indexOfChild(position.findViewById(position.checkedRadioButtonId)).coerceIn(0, 2)
+            val metrics = sizePreview.update(previewDisplay, previewVisual, translated.isChecked, positionIndex)
+            if (!heightExplicit) {
+                val thumb = AdaptiveOverlaySizing.progressForHeight(metrics.resolvedHeightPx, metrics.range)
+                if (heightSlider.progress != thumb) {
+                    syncingHeightSlider = true
+                    heightSlider.progress = thumb
+                    syncingHeightSlider = false
+                }
+            }
+            heightSlider.isEnabled = metrics.range.maximum > metrics.range.minimum
+            val range = metrics.range
+            val pct = (metrics.resolvedHeightPx * 100f / previewDisplay.bounds.height).roundToInt()
+            if (metrics.explicit) {
+                heightLabel.text = "浮窗高度上限　${metrics.resolvedHeightPx} px（屏高 $pct%）"
+                val limitNote = if (metrics.requiredWindowPx > range.maximum) {
+                    "\n安全区/半屏上限 ${range.maximum} px，小于当前字幕所需 ${metrics.requiredWindowPx} px，已按上限显示。"
+                } else ""
+                sizePreviewInfo.text = "单行约 ${metrics.autoMinHeightPx} px\n上限 ${metrics.resolvedHeightPx} px\n可调 ${range.minimum}–${range.maximum} px\n宽度上限 ${metrics.widthPx} px$limitNote"
+            } else {
+                heightLabel.text = "浮窗高度上限　自动（推荐）"
+                val old = if (previewVisual.heightPercent != 100) "（旧版上限 ${previewVisual.heightPercent}%）" else ""
+                val limitNote = if (metrics.requiredWindowPx > metrics.resolvedHeightPx) {
+                    "\n当前字体需要 ${metrics.requiredWindowPx} px，超出安全区或半屏上限。"
+                } else ""
+                sizePreviewInfo.text = "自动高度$old\n单行约 ${metrics.autoMinHeightPx} px\n上限 ${metrics.resolvedHeightPx} px\n宽度上限 ${metrics.widthPx} px$limitNote"
+            }
+        }
 
         // Material You 主题角色：API31+ 默认读取系统动态色；旧版/品牌模式使用静态回退。
         addText(body, "主题与材质", 16, 14, accent, true)
@@ -1066,12 +1219,14 @@ class MainActivity : Activity() {
             OverlayStyleRules.normalize(
                 OverlayVisualStyle(
                     widthPercent = widthSlider.progress,
-                    heightPercent = heightSlider.progress,
+                    heightPercent = heightPercent,
                     source = sourceStyle.copy(fontSp = sourceFont.progress, colorArgb = sourceColor),
                     translation = translationStyle.copy(fontSp = translationFont.progress, colorArgb = targetColor),
                     themeMode = themeMode,
                     glass = glassSwitch.isChecked,
-                    boundaryProfile = boundaryProfile
+                    lightStrips = lightStrips,
+                    boundaryProfile = boundaryProfile,
+                    heightProgress = if (heightExplicit) heightSlider.progress else null
                 )
             )
         }
@@ -1142,8 +1297,8 @@ class MainActivity : Activity() {
             state.busy && !state.canStop -> "正在停止"
             state.recording -> if (captureOnly) "仅采集" else "识别中"
             state.busy -> "正在启动"
-            importing -> "导入中"
-            !modelPresent -> "待导入模型"
+            importing -> "模型处理中"
+            !modelPresent -> "待获取模型"
             else -> "待机"
         })
         val empty = home.partial == null && home.final == null
@@ -1153,8 +1308,8 @@ class MainActivity : Activity() {
             state.busy && captureOnly -> recognition.detail
             state.recording -> "请在播放器中播放一段有人声的内容。"
             state.busy -> recognition.detail.ifBlank { state.detail }
-            importing -> "正在导入识别模型，请稍候。"
-            !modelPresent -> "导入中英识别模型后，就能开始看字幕。"
+            importing -> "正在处理本机模型，请稍候。"
+            !modelPresent -> "下载或导入中英识别模型后，就能开始看字幕。"
             else -> "点击开始字幕，再切换到播放器。"
         })
         updateCaption(partialCaption, "实时", home.partial?.original.orEmpty())
@@ -1182,20 +1337,22 @@ class MainActivity : Activity() {
             state.busy -> state.detail
             state.detail != "未开始" -> state.detail
             modelPresent -> "已找到识别模型，开始时校验。"
-            else -> "需要配套的识别模型 ZIP，约 200 MB。"
+            modelStorageError.isNotEmpty() -> "模型目录初始化未完成，请打开模型中心重试；已安装文件未被覆盖。"
+            else -> "需要中英识别模型（约 200 MB），可在模型中心下载或导入 ZIP。"
         })
         updateOptional(translationStatus, if (state.busy && !captureOnly) state.translationStatus else "")
         updateOptional(captionHealth, if (captions.overflowDropped > 0) {
             "识别事件积压：缺失 ${captions.overflowDropped} 个事件（序号 ${captions.overflowFirstSeq ?: "未知"}–${captions.overflowLastSeq ?: "未知"}），部分字幕可能缺失。"
         } else "")
         updateOptional(guidance, localMessage)
-        val canStart = !state.busy && !requestPending && !modelPickerPending
-        val canConfigure = canStart && !importing
+        // 模型下载、导入、移除期间所有采集入口（包括仅采集）都禁用；服务启动入口还会再次检查忙锁。
+        val canStart = !state.busy && !requestPending && !modelPickerPending && !importing
+        val canConfigure = canStart
         val title = when {
             state.canStop -> "停止采集"
             state.busy -> "正在停止…"
             requestPending -> "等待授权…"
-            importing -> "正在导入…"
+            importing -> "正在处理模型…"
             else -> "开始字幕"
         }
         if (primary.text != title || primary.tag != state.canStop) {
@@ -1232,8 +1389,13 @@ class MainActivity : Activity() {
         notificationSettings.available(canStart)
         appSettings.available(canStart)
         updateText(modelStatus, modelImportMessage.ifEmpty {
-            if (modelPresent) "已找到中英识别模型，启动时自动校验。"
-            else "首次使用请导入配套的中英识别模型 ZIP（约 200 MB），无需解压。离线翻译与精修模型可按需添加。"
+            when {
+                importing -> "模型任务进行中，完成后会自动刷新。"
+                modelPresent -> "已找到中英识别模型，启动时自动校验。"
+                modelStorageError.isNotEmpty() ->
+                    "模型目录初始化未完成：$modelStorageError 已保留原文件；请打开模型中心重试。"
+                else -> "首次使用可在模型中心下载中英识别模型（约 200 MB，仅点击后联网并校验固定 SHA-256），或导入官方原件。离线翻译与精修模型可按需添加。"
+            }
         })
         if (BuildConfig.DEBUG && diagnosticOpen) {
             val peak = if (state.peakRms >= 0) state.peakRms.toString() else "暂无"

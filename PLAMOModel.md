@@ -10,17 +10,17 @@
 
 ## 获取与导入
 
-模型较大，建议在电脑上下载后再复制到手机，或直接在运行 LM Studio 的 PC 中选用同一个模型：
+在「模型中心 · 下载或导入」点「下载 PLaMo 翻译模型」即可在手机上下载和校验。如需离线导入，可在电脑上取得同一份 GGUF，再复制到手机。下面的脚本可以下载或校验原件：
 
 ```powershell
-python .\_Scripts\Get-MTPLaMo.py --verify-only 'D:\LLM\pfnet\plamo-3-translate-0.8b-GGUF\plamo-3-translate-0.8b-Q4_K_M.gguf'
+python .\_Scripts\Get-MTPLaMo.py --verify-only '.\plamo-3-translate-0.8b-Q4_K_M.gguf'
 # 如果还没有该文件：
 python .\_Scripts\Get-MTPLaMo.py
 ```
 
 默认下载目标是 `work/mt-models/plamo-3-translate-0.8b-Q4_K_M.gguf`。脚本按固定大小与 SHA-256 校验，不用覆盖已有文件。也可从[官方模型页](https://modelscope.cn/models/pfnet/plamo-3-translate-0.8b-GGUF)手工取得同一文件。
 
-在手机应用内打开「模型管理 · 离线翻译与句末精修」→「导入翻译模型 GGUF」，选择上述 `.gguf` 原文件导入。应用使用 llama.cpp 的 CPU 推理（arm64-v8a，2 线程）；支持中英互译目标，先显示原文，定稿后再异步附加译文。
+手动安装时打开「模型中心 · 下载或导入」→「手动导入翻译模型 GGUF」，选择上述 `.gguf` 原文件。安装不会自动改变翻译方式，请在开始字幕前选择「本地翻译」。应用使用 llama.cpp 的 CPU 推理（arm64-v8a，2 线程），支持中英互译；原文先显示，可修订预译随后更新，终译完成后替换预览。
 
 ## 许可
 

@@ -1,6 +1,7 @@
 package com.harness.subtitlelite
 
 import kotlin.math.roundToLong
+import kotlin.math.roundToInt
 
 internal data class ScreenRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
     init {
@@ -29,6 +30,96 @@ internal enum class ButtonKind { MOVE, EXPAND, RETURN_LIVE, READ_STATUS }
 internal data class ControlSpec(val kind: ButtonKind, val width: Int, val height: Int)
 
 internal data class ButtonSlot(val kind: ButtonKind, val rect: ScreenRect)
+
+/**
+ * 可点操作键实际绘制的符号（OverlaySymbolControls.kt 的 Canvas 矢量路径按此枚举选形）。
+ * `symbol` 同时是 labelFor 返回的文本标签与测试断言值；真实按键不排版该字符，
+ * 所以系统字体缺字时也不会出现方框或空白。
+ */
+internal enum class ControlSymbol(val symbol: String) {
+    HISTORY_TOGGLE("⇅"),
+    FIXED("◬"),
+    MOVABLE("◯"),
+    RETURN_LIVE("↩"),
+    TRANSLATION("⇄")
+}
+
+/** 展开标题内的可点动作。它们与外部独立键共用同一套符号与中文无障碍说明。 */
+internal enum class HeaderAction { TRANSLATION, RETURN_LIVE, COLLAPSE }
+
+/**
+ * 静默仅留 ⇅，外观与 48dp 的触摸范围解耦。状态提示是只读文字块。
+ */
+internal object OverlayControlPolicy {
+    const val CORNER_DP = 6
+    fun faceSize(density: Float) = (32 * density).roundToInt() to (24 * density).roundToInt()
+
+    fun isOperation(kind: ButtonKind): Boolean = kind != ButtonKind.READ_STATUS
+
+    /**
+     * 只计算独立窗口：展开时移动和收起均在标题栏，不再外挂第二套按钮；
+     * 回看加回到实时与状态块；有通知但仍在跟随时只加状态块。
+     */
+    fun buttonKinds(state: OverlayReadState, buttonMoveMode: Boolean): List<ButtonKind> {
+        if (!state.controlsVisible || state.expanded) return emptyList()
+        return buildList {
+            if (state.onlyExpandButton) {
+                add(ButtonKind.EXPAND)
+                return@buildList
+            }
+            if (buttonMoveMode) add(ButtonKind.MOVE)
+            add(ButtonKind.EXPAND)
+            if (!state.following) {
+                add(ButtonKind.RETURN_LIVE)
+                add(ButtonKind.READ_STATUS)
+            } else if (state.notice != null) {
+                add(ButtonKind.READ_STATUS)
+            }
+        }
+    }
+
+    /** 固定显示 ◬，可移动显示 ◯；⇅ 在展开与收起两态共用，由中文说明表达当前动作。 */
+    fun operationSymbol(kind: ButtonKind, moveFixed: Boolean): ControlSymbol = when (kind) {
+        ButtonKind.MOVE -> if (moveFixed) ControlSymbol.FIXED else ControlSymbol.MOVABLE
+        ButtonKind.EXPAND -> ControlSymbol.HISTORY_TOGGLE
+        ButtonKind.RETURN_LIVE -> ControlSymbol.RETURN_LIVE
+        ButtonKind.READ_STATUS -> throw IllegalArgumentException("READ_STATUS is not an operation")
+    }
+
+    /** 操作键的中文无障碍说明与点按后的状态一致。 */
+    fun operationDescription(kind: ButtonKind, expanded: Boolean, moveFixed: Boolean): String = when (kind) {
+        ButtonKind.MOVE -> if (moveFixed) "字幕位置固定，点按切换为移动" else "字幕位置可移动，点按切换为固定"
+        ButtonKind.EXPAND -> if (expanded) "收起字幕历史" else "展开字幕历史"
+        ButtonKind.RETURN_LIVE -> "回到实时字幕并清除未读"
+        ButtonKind.READ_STATUS -> throw IllegalArgumentException("READ_STATUS is not an operation")
+    }
+
+    /** 外部窗口的透明触区不随可见键面缩小。 */
+    fun operationSpec(kind: ButtonKind, touchPx: Int): ControlSpec {
+        require(isOperation(kind)) { "READ_STATUS is a read-only status block" }
+        val side = touchPx.coerceAtLeast(1)
+        return ControlSpec(kind, side, side)
+    }
+
+    /** 操作键是独立窗口，不随静默底板降到 0.10；始终取有字态可见 Alpha，并受系统触摸上限约束。 */
+    fun operationAlpha(configuredAlpha: Float, maxTouchAlpha: Float): Float =
+        AdaptiveOverlaySizing.alpha(idle = false, configuredAlpha = configuredAlpha, maxTouchAlpha = maxTouchAlpha)
+
+    /** 静默/空态的低透明底板不接收触摸；有字主窗与展开历史才接收。 */
+    fun panelAcceptsTouch(idleVisible: Boolean): Boolean = !idleVisible
+
+    fun headerSymbol(action: HeaderAction): ControlSymbol = when (action) {
+        HeaderAction.TRANSLATION -> ControlSymbol.TRANSLATION
+        HeaderAction.RETURN_LIVE -> ControlSymbol.RETURN_LIVE
+        HeaderAction.COLLAPSE -> ControlSymbol.HISTORY_TOGGLE
+    }
+
+    fun headerDescription(action: HeaderAction, showTranslation: Boolean): String = when (action) {
+        HeaderAction.TRANSLATION -> if (showTranslation) "隐藏译文，仅显示原文" else "显示原文和译文"
+        HeaderAction.RETURN_LIVE -> "回到实时字幕并清除未读"
+        HeaderAction.COLLAPSE -> "收起字幕历史"
+    }
+}
 
 internal data class OverlayFrame(
     val caption: ScreenRect,
@@ -60,7 +151,7 @@ internal object OverlayGeometry {
     data class ExpandedHeightChoice(val height: Int, val clampReason: String?)
 
     /**
-     * 常规屏幕直接取 round(2H/5)。只有安全区或容纳外部圆键的极小空间不够时才限高，
+     * 常规屏幕直接取 round(2H/5)。只有安全区或容纳外部控件的极小空间不够时才限高，
      * 原因交给调用方记录元数据，不用字号或行数替代高度。
      */
     fun expandedHeightFor(

@@ -3,11 +3,11 @@ package com.harness.subtitlelite
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
-import android.util.TypedValue
 import android.view.View
 import android.widget.OverScroller
 import kotlin.math.roundToInt
@@ -19,15 +19,10 @@ internal data class CompactCaptionItem(
     val draft: Boolean
 )
 
-internal data class AdaptiveCaptionViewport(
-    val width: Int,
-    val height: Int,
-    val wrapped: Boolean
-)
+internal data class AdaptiveCaptionViewport(val width: Int, val height: Int)
 
 /**
- * 两行、可停在任意字词处的连续横向阅读区。宽度来自 Paint 对当前字体的真实测量；
- * 视口裁剪只发生在 Canvas 绘制，不在正文上设置 ellipsize。惯性由 OverScroller 按显示帧推进。
+ * 实时使用逐行底色和实测行高。横滑后才进入跨句连续横向阅读，原始文本和锚点不受断行影响。
  */
 internal class CompactCaptionView(context: Context) : View(context) {
     private val sourcePaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
@@ -45,20 +40,18 @@ internal class CompactCaptionView(context: Context) : View(context) {
     private val state = CompactViewportState(1f, dp(12))
     private val scroller = OverScroller(context)
     private var items: List<CompactCaptionItem> = emptyList()
-    private var sourceMetricsHeight = 0f
-    private var targetMetricsHeight = 0f
+    private val spacing = OverlayCaptionMeasure.spacing(resources.displayMetrics)
+    private val insetX = dp(7).roundToInt()
+    private val strip = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(1) }
+    private var sourceMetricsHeight = 0
+    private var targetMetricsHeight = 0
     private var contentHeight = 0
-    private var wrappedSource: StaticLayout? = null
-    private var wrappedTarget: StaticLayout? = null
-    private var isWrapped = false
-    private var adaptiveItems: List<CompactCaptionItem>? = null
-    private var adaptiveSource: CaptionTextStyle? = null
-    private var adaptiveTranslation: CaptionTextStyle? = null
-    private var adaptiveShowTranslation = false
+    private data class Row(val layout: StaticLayout, val line: Int, val y: Int, val height: Int)
+    private val rows = mutableListOf<Row>()
     private var adaptiveMaxWidth = -1
     private var adaptiveMaxHeight = -1
-    private var adaptiveMinHeight = -1
-    private var adaptiveMinWidth = -1
+    private var adaptiveHardLimit = -1
     private var adaptiveResult: AdaptiveCaptionViewport? = null
     private var lastSource: CaptionTextStyle? = null
     private var lastTranslation: CaptionTextStyle? = null
@@ -75,7 +68,14 @@ internal class CompactCaptionView(context: Context) : View(context) {
 
     private fun dp(value: Int): Float = value * resources.displayMetrics.density
 
-    val following: Boolean get() = state.following
+    fun setStripColors(colors: OverlayColors, visual: OverlayVisualStyle) {
+        strip.color = if (visual.lightStrips) OverlayCaptionMeasure.LIGHT_STRIP else colors.panelBottom
+        rim.color = if (visual.glass && !visual.lightStrips) colors.stroke else Color.TRANSPARENT
+        for (paint in listOf(sourcePaint, targetPaint, draftPaint)) {
+            paint.setShadowLayer(dp(1), 0f, dp(1) * 0.4f, 0xD0000000.toInt())
+        }
+        invalidate()
+    }
 
     fun bind(
         items: List<CompactCaptionItem>,
@@ -85,20 +85,19 @@ internal class CompactCaptionView(context: Context) : View(context) {
         translationTypeface: Typeface,
         showTranslation: Boolean
     ) {
+        val sourceSize = OverlayCaptionMeasure.textSizePx(source.fontSp, resources.displayMetrics)
+        val targetSize = OverlayCaptionMeasure.textSizePx(translation.fontSp, resources.displayMetrics)
         if (this.items == items && lastSource == source && lastTranslation == translation &&
-            lastShowTranslation == showTranslation && width > 0) return
+            lastShowTranslation == showTranslation && sourcePaint.textSize == sourceSize &&
+            targetPaint.textSize == targetSize && sourcePaint.typeface == sourceTypeface &&
+            targetPaint.typeface == translationTypeface) return
         this.items = items
-        adaptiveItems = null
         adaptiveResult = null
         lastSource = source
         lastTranslation = translation
         lastShowTranslation = showTranslation
-        sourcePaint.textSize = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_SP, source.fontSp.toFloat(), resources.displayMetrics
-        )
-        targetPaint.textSize = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_SP, translation.fontSp.toFloat(), resources.displayMetrics
-        )
+        sourcePaint.textSize = sourceSize
+        targetPaint.textSize = targetSize
         draftPaint.textSize = targetPaint.textSize
         sourcePaint.color = source.colorArgb
         targetPaint.color = translation.colorArgb
@@ -106,27 +105,21 @@ internal class CompactCaptionView(context: Context) : View(context) {
         sourcePaint.typeface = sourceTypeface
         targetPaint.typeface = translationTypeface
         draftPaint.typeface = Typeface.create(translationTypeface, Typeface.ITALIC)
-        val available = (width - paddingLeft - paddingRight).coerceAtLeast(1).toFloat()
+        val available = (width - 2 * insetX).coerceAtLeast(1).toFloat()
         state.resize(available)
         val measured = items.map { item ->
             val target = if (showTranslation) item.translation.orEmpty() else ""
             CompactBlock(
                 key = item.key,
                 sourceWidth = sourcePaint.measureText(item.source),
-                targetWidth = targetPaint.measureText(target)
+                targetWidth = (if (item.draft) draftPaint else targetPaint).measureText(target)
             )
         }
         state.update(measured)
-        val fm = sourcePaint.fontMetrics
+        val fm = sourcePaint.fontMetricsInt
         sourceMetricsHeight = fm.descent - fm.ascent
-        val tm = targetPaint.fontMetrics
+        val tm = targetPaint.fontMetricsInt
         targetMetricsHeight = tm.descent - tm.ascent
-        // 纯原文只占一行字体度量，不为不存在/被隐藏的译文行留空白或等待提示。
-        val desiredHeight = (sourceMetricsHeight + if (showTranslation) targetMetricsHeight + dp(3) else 0f) +
-            dp(8) + paddingTop + paddingBottom
-        val measuredHeight = desiredHeight.roundToInt()
-        contentHeight = measuredHeight
-        if (minimumHeight != measuredHeight) minimumHeight = measuredHeight
         contentDescription = if (items.isEmpty()) "连续字幕" else buildString {
             append("连续字幕：")
             items.lastOrNull()?.let {
@@ -139,7 +132,7 @@ internal class CompactCaptionView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        state.resize((w - paddingLeft - paddingRight).coerceAtLeast(1).toFloat())
+        state.resize((w - 2 * insetX).coerceAtLeast(1).toFloat())
     }
 
     /**
@@ -147,110 +140,89 @@ internal class CompactCaptionView(context: Context) : View(context) {
      * 测量时本视图占满整个安全区高度。这里只按两行字体高度取内容值，上限才用父约束。
      */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desiredHeight = maxOf(contentHeight, suggestedMinimumHeight)
         setMeasuredDimension(
             resolveSizeAndState(suggestedMinimumWidth, widthMeasureSpec, 0),
-            resolveSizeAndState(desiredHeight, heightMeasureSpec, 0)
+            resolveSizeAndState(contentHeight, heightMeasureSpec, 0)
         )
     }
 
-    /** 无字底板只保留可计算高度；窗口尺寸仍由外层自适应策略和屏幕安全区决定。 */
-    fun prepareIdle(viewportHeight: Int) {
-        wrappedSource = null
-        wrappedTarget = null
-        isWrapped = false
-        adaptiveItems = null
-        adaptiveResult = null
-        contentHeight = viewportHeight.coerceAtLeast(1)
-        if (minimumHeight != contentHeight) minimumHeight = contentHeight
-        invalidate()
-    }
-
-    /** 手动回看时固定进入既有双行横向连续滚动，不因新文本改动并保持锚点。 */
-    fun prepareHorizontal(viewportWidth: Int, viewportHeight: Int) {
-        wrappedSource = null
-        wrappedTarget = null
-        isWrapped = false
-        adaptiveItems = null
-        adaptiveResult = null
-        contentHeight = viewportHeight.coerceAtLeast(1)
-        if (minimumHeight != contentHeight) minimumHeight = contentHeight
-        state.resize((viewportWidth - paddingLeft - paddingRight).coerceAtLeast(1).toFloat())
-        invalidate()
-    }
-
-    /**
-     * 有字时按最新句实际字体宽度增长；短句只占所需宽度，长句在最大宽度内换行增高。
-     * 若换行高度超过竖屏 695/横屏 316 上限，则退回既有双行横向连续滚动，不丢内容。
-     */
-    fun prepareAdaptive(
-        maxViewportWidth: Int,
-        maxViewportHeight: Int,
-        minViewportHeight: Int,
-        minViewportWidth: Int
-    ): AdaptiveCaptionViewport {
-        val maxW = maxViewportWidth.coerceAtLeast(1)
-        val maxH = maxViewportHeight.coerceAtLeast(1)
-        if (adaptiveResult != null && adaptiveItems == items &&
-            adaptiveSource == lastSource && adaptiveTranslation == lastTranslation &&
-            adaptiveShowTranslation == lastShowTranslation &&
-            adaptiveMaxWidth == maxW && adaptiveMaxHeight == maxH &&
-            adaptiveMinHeight == minViewportHeight && adaptiveMinWidth == minViewportWidth
-        ) return adaptiveResult!!
-        val latest = items.lastOrNull()
-        val latestWidth = latest?.let { item ->
-            val target = if (lastShowTranslation) item.translation.orEmpty() else ""
-            maxOf(sourcePaint.measureText(item.source), targetPaint.measureText(target))
-        } ?: 0f
-        val minW = minOf(minViewportWidth.coerceAtLeast(1), maxW)
-        val desiredWidth = AdaptiveOverlaySizing.activeWidth(maxW, latestWidth, 0, minW)
-        val sourceLayout = if (latest != null) {
-            staticLayout(latest.source, sourcePaint, desiredWidth)
-        } else null
-        val targetText = latest?.takeIf { lastShowTranslation }?.translation
-        val targetLayout = if (latest != null && !targetText.isNullOrBlank()) {
-            staticLayout(targetText, if (latest.draft) draftPaint else targetPaint, desiredWidth)
-        } else null
-        val rawWrappedHeight = paddingTop + paddingBottom + (sourceLayout?.height ?: 0) +
-            if (targetLayout != null) dp(3).roundToInt() + targetLayout.height else 0
-        val minH = minOf(minViewportHeight.coerceAtLeast(1), maxH)
-        val result = if (latest != null && rawWrappedHeight <= maxH) {
-            wrappedSource = sourceLayout
-            wrappedTarget = targetLayout
-            isWrapped = true
-            val h = maxOf(rawWrappedHeight, minH)
-            contentHeight = h
-            AdaptiveCaptionViewport(desiredWidth, h, wrapped = true)
-        } else {
-            wrappedSource = null
-            wrappedTarget = null
-            isWrapped = false
-            val fallbackHeight = (sourceMetricsHeight +
-                (if (lastShowTranslation) targetMetricsHeight + dp(3) else 0f) + dp(8) +
-                paddingTop + paddingBottom).roundToInt().coerceIn(minH, maxH)
-            contentHeight = fallbackHeight
-            AdaptiveCaptionViewport(maxW, fallbackHeight, wrapped = false)
+    private fun setHeightPx(px: Int) {
+        if (contentHeight != px) {
+            contentHeight = px
+            requestLayout()
         }
-        if (minimumHeight != contentHeight) minimumHeight = contentHeight
-        adaptiveItems = items
-        adaptiveSource = lastSource
-        adaptiveTranslation = lastTranslation
-        adaptiveShowTranslation = lastShowTranslation
+    }
+
+    /** 仅用于计算滑杆允许的上限，不能拿它给未到达的译文占位。 */
+    fun requiredViewportHeight(): Int = spacing.required(sourceMetricsHeight,
+        if (lastShowTranslation) targetMetricsHeight else 0)
+
+    fun singleRowHeight(): Int = spacing.required(sourceMetricsHeight)
+
+    fun readFrom(entry: CaptionEntry) {
+        stopFling()
+        state.readFrom(CaptionDisplaySelector.entryKey(entry))
+        invalidate()
+    }
+
+    fun prepareHorizontal(viewportWidth: Int, viewportHeight: Int) {
+        if (rows.isEmpty() && contentHeight == viewportHeight && width == viewportWidth) return
+        rows.clear()
+        adaptiveResult = null
+        setHeightPx(viewportHeight.coerceAtLeast(1))
+        state.resize((viewportWidth - 2 * insetX).coerceAtLeast(1).toFloat())
+        invalidate()
+    }
+
+    /** 一种语言只建一个布局。行高取实际 fallback 字体排版结果，行距和底色由同一份行表决定。 */
+    fun prepareAdaptive(maxW: Int, maxH: Int, hardLimit: Int): AdaptiveCaptionViewport {
+        if (adaptiveMaxWidth == maxW && adaptiveMaxHeight == maxH && adaptiveHardLimit == hardLimit)
+            adaptiveResult?.let { return it }
+        rows.clear()
+        val latest = items.lastOrNull()
+        val measured = state.blocks().lastOrNull()
+        val desiredWidth = AdaptiveOverlaySizing.activeWidth(maxW,
+            maxOf(measured?.sourceWidth ?: 0f, measured?.targetWidth ?: 0f), 2 * insetX, dp(160).roundToInt())
+        val textWidth = (desiredWidth - 2 * insetX).coerceAtLeast(1)
+        val source = layoutLines(latest?.source, sourcePaint, textWidth)
+        val target = layoutLines(latest?.takeIf { lastShowTranslation }?.translation,
+            if (latest?.draft == true) draftPaint else targetPaint, textWidth)
+        fun heights(layout: StaticLayout?) = if (layout == null) emptyList() else
+            List(layout.lineCount) { layout.getLineBottom(it) - layout.getLineTop(it) }
+        val sourceHeights = heights(source)
+        val targetHeights = heights(target)
+        val selection = spacing.fit(sourceHeights, targetHeights, maxH, hardLimit)
+        var y = 0
+        fun append(layout: StaticLayout?, heights: List<Int>, count: Int) {
+            if (layout == null) return
+            val first = layout.lineCount - count
+            for (i in first until layout.lineCount) {
+                if (y > 0) y += if (i == first) spacing.groupGap else spacing.rowGap
+                val h = heights[i] + 2 * spacing.inset
+                rows += Row(layout, i, y, h)
+                y += h
+            }
+        }
+        append(source, sourceHeights, selection.source)
+        append(target, targetHeights, selection.target)
+        setHeightPx(selection.height)
         adaptiveMaxWidth = maxW
         adaptiveMaxHeight = maxH
-        adaptiveMinHeight = minViewportHeight
-        adaptiveMinWidth = minViewportWidth
-        adaptiveResult = result
+        adaptiveHardLimit = hardLimit
         invalidate()
-        return result
+        return AdaptiveCaptionViewport(desiredWidth, selection.height).also { adaptiveResult = it }
     }
 
-    private fun staticLayout(text: String, paint: TextPaint, width: Int): StaticLayout =
-        StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
-            .setIncludePad(false)
-            .setLineSpacing(dp(2), 1f)
+    private fun layoutLines(text: String?, paint: TextPaint, width: Int): StaticLayout? {
+        if (text.isNullOrBlank()) return null
+        val wrapped = CaptionLineBreaker.lines(text, width) { start, end -> paint.measureText(text, start, end) }
+            .joinToString("\n")
+        return StaticLayout.Builder.obtain(wrapped, 0, wrapped.length, paint, width)
+            .setIncludePad(false).setUseLineSpacingFromFallbacks(true)
+            .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .build()
+    }
 
     fun beginUserScroll(deltaX: Float) {
         scroller.forceFinished(true)
@@ -320,40 +292,47 @@ internal class CompactCaptionView(context: Context) : View(context) {
         }
     }
 
+    private fun drawStrip(canvas: Canvas, y: Int, h: Int) {
+        val r = minOf(dp(7), h * 0.3f)
+        canvas.drawRoundRect(0f, y.toFloat(), width.toFloat(), (y + h).toFloat(), r, r, strip)
+        if (rim.color != Color.TRANSPARENT) {
+            val d = rim.strokeWidth / 2
+            canvas.drawRoundRect(d, y + d, width - d, y + h - d, r, r, rim)
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val snapshot = state.blocks()
-        if (snapshot.isEmpty() || items.isEmpty()) return
-        canvas.save()
-        canvas.clipRect(paddingLeft, paddingTop, width - paddingRight, height - paddingBottom)
-        if (isWrapped) {
-            val source = wrappedSource
-            val target = wrappedTarget
-            val wrappedHeight = (source?.height ?: 0) +
-                if (target != null) dp(3).roundToInt() + target.height else 0
-            val top = paddingTop + ((height - paddingTop - paddingBottom - wrappedHeight)
-                .coerceAtLeast(0)) / 2f
-            canvas.translate(paddingLeft.toFloat(), top)
-            source?.draw(canvas)
-            if (target != null) {
-                canvas.translate(0f, (source?.height ?: 0) + dp(3))
-                target.draw(canvas)
+        if (items.isEmpty()) return
+        if (rows.isNotEmpty()) {
+            for (row in rows) {
+                drawStrip(canvas, row.y, row.height)
+                canvas.save()
+                val top = row.y + spacing.inset
+                canvas.clipRect(0, top, width, row.y + row.height - spacing.inset)
+                canvas.translate(insetX.toFloat(), (top - row.layout.getLineTop(row.line)).toFloat())
+                row.layout.draw(canvas)
+                canvas.restore()
             }
-            canvas.restore()
             return
         }
-        val firstBaseline = paddingTop - sourcePaint.fontMetrics.ascent
-        val secondBaseline = paddingTop + sourceMetricsHeight + dp(3) - targetPaint.fontMetrics.ascent
-        for (placement in state.placements()) {
+        val placements = state.placements()
+        val secondTop = singleRowHeight() + spacing.groupGap
+        drawStrip(canvas, 0, singleRowHeight())
+        if (lastShowTranslation && placements.any { !items[it.index].translation.isNullOrBlank() }) {
+            drawStrip(canvas, secondTop, spacing.required(targetMetricsHeight))
+        }
+        canvas.save()
+        canvas.clipRect(insetX, 0, width - insetX, height)
+        val firstBaseline = spacing.inset - sourcePaint.fontMetrics.ascent
+        for (placement in placements) {
             val item = items.getOrNull(placement.index) ?: continue
-            val left = paddingLeft.toFloat()
+            val left = insetX.toFloat()
             canvas.drawText(item.source, left + placement.sourceX, firstBaseline, sourcePaint)
             if (lastShowTranslation && !item.translation.isNullOrBlank()) {
                 val paint = if (item.draft) draftPaint else targetPaint
+                val secondBaseline = secondTop + spacing.inset - paint.fontMetrics.ascent
                 canvas.drawText(item.translation, left + placement.targetX, secondBaseline, paint)
-                if (item.draft) {
-                    // 斜体与文字旁的细小预译标记同时提示可修订，终译到达时原位正交替换。
-                }
             }
         }
         canvas.restore()

@@ -1,5 +1,8 @@
 package com.harness.subtitlelite
 
+import java.io.File
+import java.nio.file.Files
+
 private fun formatterSamples(): List<Pair<String, String>> = listOf(
     "HELLO, i AM HERE. ARE YOU? yes!" to "Hello, I am here. Are you? Yes!",
     "“i’M READY,” i SAID. i'LL GO." to "“I’m ready,” I said. I'll go.",
@@ -626,11 +629,335 @@ private fun repairV101Tests() {
     }
 }
 
+private fun recordsTemp(prefix: String): File {
+    val root = File(System.getProperty("subtitlelite.repo") ?: ".", "work")
+    if (!root.isDirectory) root.mkdirs()
+    return Files.createTempDirectory(root.toPath(), prefix).toFile()
+}
+
+private fun recordSession(key: String, original: String, translation: String, sid: Long = 5L): TranscriptSession {
+    val timeline = CaptionTimeline(true)
+    timeline.wire("F\t1\t$original", 10)
+    timeline.wire("D\t1\tcloud\t$translation", 20)
+    return TranscriptSession(
+        key = key, sessionId = sid, startedAtMs = 1_000L, endedAtMs = 2_000L,
+        modeLabel = "云端翻译", directionLabel = "英语 → 中文", entries = timeline.history.transcriptEntries()
+    )
+}
+
+private fun recordReadBoundTests() {
+    test("A3-REC-01 预览有界、UTF-8 尾部边界、异常/空/缺失记录降级且不产生坏快照") {
+        val root = recordsTemp("a3rec-preview-")
+        val dir = File(root, "transcripts")
+        check(dir.mkdirs(), "preview fixture directory")
+        val store = TranscriptStore(dir, 5) { 3_000L }
+        val key = TranscriptStore.token(1_700_000_000_123L, 7L)
+        val valid = File(dir, "session-$key.txt")
+        val payload = "HEAD-" + "x".repeat(5_000) + "-TAIL"
+        valid.writeText(payload, Charsets.UTF_8)
+        val record = store.list().single { it.key == key }
+        val preview = store.preview(record, maxBytes = 64)
+        expect(RecordTextState.OK, preview.state, "valid prefix state")
+        check(preview.truncated, "large record preview marked truncated")
+        expect(64, preview.text.length, "preview bounded by requested byte count for ASCII")
+        expect("HEAD-" + "x".repeat(59), preview.text, "only prefix shown")
+        check(!preview.text.contains("TAIL"), "tail not loaded in bounded preview")
+        expect(payload.length.toLong(), preview.totalBytes, "total byte size reported")
+
+        val exports = File(root, "exports")
+        val full = File(exports, "full.txt")
+        expect(SnapshotOutcome.OK, store.snapshot(record, full), "valid large record snapshots")
+        expect(payload, full.readText(Charsets.UTF_8), "export snapshot keeps the full record")
+        val limited = File(exports, "limited.txt")
+        expect(SnapshotOutcome.TOO_LARGE, store.snapshot(record, limited, maxBytes = 100), "snapshot limit")
+        check(!limited.exists(), "oversize snapshot removed")
+        val occupied = File(exports, "pre-existing.txt").apply { writeText("KEEP-EXISTING", Charsets.UTF_8) }
+        expect(SnapshotOutcome.FAILED, store.snapshot(record, occupied), "existing destination refused")
+        expect("KEEP-EXISTING", occupied.readText(Charsets.UTF_8), "existing destination not truncated or deleted")
+        val absentSource = File(dir, "session-${TranscriptStore.token(1_700_000_000_128L, 12L)}.txt")
+        expect(SnapshotOutcome.MISSING,
+            RecordContent.snapshotUtf8File(absentSource, occupied, 1_024), "missing source refused")
+        expect("KEEP-EXISTING", occupied.readText(Charsets.UTF_8), "missing source does not delete unrelated existing target")
+
+        val badKey = TranscriptStore.token(1_700_000_000_124L, 8L)
+        val bad = File(dir, "session-$badKey.txt")
+        bad.writeBytes(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x41))
+        val badRecord = store.list().first { it.key == badKey }
+        val badPreview = store.preview(badRecord)
+        expect(RecordTextState.INVALID, badPreview.state, "invalid UTF-8 degrades to state")
+        expect("", badPreview.text, "invalid bytes not handed to TextView")
+        check(store.read(bad).contains("异常") && !store.read(bad).contains("A"), "read notice has no raw corrupt content")
+        val badSnapshot = File(exports, "bad.txt")
+        expect(SnapshotOutcome.INVALID, store.snapshot(badRecord, badSnapshot), "corrupt record refused by export")
+        check(!badSnapshot.exists(), "invalid export leaves no staging file")
+
+        val controlKey = TranscriptStore.token(1_700_000_000_125L, 9L)
+        val control = File(dir, "session-$controlKey.txt")
+        control.writeBytes("A\u0000B".toByteArray(Charsets.UTF_8))
+        val controlRecord = store.list().first { it.key == controlKey }
+        expect(RecordTextState.INVALID, store.preview(controlRecord).state, "NUL binary degrades")
+        val controlSnapshot = File(exports, "control.txt")
+        expect(SnapshotOutcome.INVALID, store.snapshot(controlRecord, controlSnapshot), "control text refused by export")
+        check(!controlSnapshot.exists(), "control export leaves no snapshot")
+
+        val emptyKey = TranscriptStore.token(1_700_000_000_126L, 10L)
+        File(dir, "session-$emptyKey.txt").writeBytes(ByteArray(0))
+        val emptyRecord = store.list().first { it.key == emptyKey }
+        expect(RecordTextState.EMPTY, store.preview(emptyRecord).state, "empty file is explicit state")
+        val emptySnapshot = File(exports, "empty.txt")
+        expect(SnapshotOutcome.EMPTY, store.snapshot(emptyRecord, emptySnapshot), "empty snapshot rejected")
+        check(!emptySnapshot.exists(), "empty export leaves no snapshot")
+
+        val missingRecord = record.copy(file = File(dir, "session-${TranscriptStore.token(1_700_000_000_127L, 11L)}.txt"))
+        expect(RecordTextState.MISSING, store.preview(missingRecord).state, "evicted/missing record degrades")
+        val outside = File(root, "outside-session.txt").apply { writeText("OUTSIDE", Charsets.UTF_8) }
+        expect(RecordTextState.MISSING, store.preview(record.copy(file = outside)).state, "outside directory refused")
+        expect("", store.read(outside), "outside file not readable")
+        expect(SnapshotOutcome.MISSING, store.snapshot(record.copy(file = outside), File(exports, "outside.txt")),
+            "outside file never exported")
+
+        val tail = File(root, "utf8-tail.txt")
+        tail.writeText("A你好", Charsets.UTF_8)
+        val cut = RecordContent.readPreview(tail, maxBytes = 4, fromEnd = true)
+        expect(RecordTextState.OK, cut.state, "tail boundary skips leading continuation bytes")
+        expect("好", cut.text, "complete trailing character decoded")
+        check(cut.truncated, "tail excerpt marked bounded/truncated")
+        expect(7L, cut.totalBytes, "UTF-8 byte length")
+    }
+}
+
+private fun recordIsolationTests() {
+    test("A3-REC-02 清除已保存只删完成记录，活动检查点/暂存/运行日志原样保留并可恢复") {
+        val root = recordsTemp("a3rec-clear-")
+        val transcriptsDir = File(root, "transcripts")
+        val logsDir = File(root, "run_logs")
+        val logs = RotatingLogStore(logsDir, 600, 5) { 1_700_000_000_000L }
+        check(logs.append("INFO", "run.only", "entries=2"), "log metadata exists")
+        val secret = "CONFIDENTIAL-CAPTION-ONE"
+        check(logs.append("INFO", "transcript.saved",
+            "entries=1 text=$secret translation=SECRET-TRANSLATION token=abc"), "hostile detail accepted only as sanitized metadata")
+        val logged = logs.files().joinToString("\n") { logs.read(it) }
+        check(logged.contains("transcript.saved") && logged.contains("entries=1"), "safe count metadata retained")
+        check(!logged.contains(secret) && !logged.contains("SECRET-TRANSLATION") && !logged.contains("token=abc"),
+            "transcript text/translation/credential never reach run logs")
+
+        val store = TranscriptStore(transcriptsDir, 5) { 3_000L }
+        val key = TranscriptStore.token(1_700_000_000_000L, 7L)
+        val saved = store.complete(recordSession(key, secret, "SECRET-TRANSLATION-ONE", 7L))!!
+        val activeKey = TranscriptStore.token(1_700_000_000_500L, 99L)
+        val active = store.checkpoint(recordSession(activeKey, "Active-only-caption", "ACTIVE-ONLY-TRANSLATION", 99L))!!
+        val activeBefore = active.readBytes()
+        val stagedKey = TranscriptStore.token(1_700_000_000_600L, 100L)
+        val staged = File(transcriptsDir, "active-$stagedKey.txt.tmp")
+        staged.writeText("ACTIVE-STAGING-SENTINEL", Charsets.UTF_8)
+        val unrelated = File(transcriptsDir, "notes.txt").apply { writeText("KEEP-ME", Charsets.UTF_8) }
+
+        // 另一个 store 实例（模拟记录页）只清完成文件；不得删除活动检查点及其正在写的暂存。
+        val pageStore = TranscriptStore(transcriptsDir, 5) { 4_000L }
+        expect(1, pageStore.deleteAll(), "only the one saved record counted")
+        check(!saved.exists(), "saved record deleted")
+        check(active.isFile && activeBefore.contentEquals(active.readBytes()), "active checkpoint byte-identical after clear")
+        check(staged.isFile && staged.readText() == "ACTIVE-STAGING-SENTINEL", "active staging untouched by clear")
+        check(unrelated.isFile && unrelated.readText() == "KEEP-ME", "unrelated file untouched")
+        check(logs.files().isNotEmpty() && logs.read(logs.files().first()).contains("run.only"), "run logs untouched by transcript clear")
+
+        expect(1, logs.clear(), "run logs independently cleared")
+        check(active.isFile && beforeContentEquals(activeBefore, active), "clearing logs does not touch transcript checkpoint")
+        expect(SnapshotOutcome.OK, logs.snapshotAllForExport(File(root, "export-run.txt")), "run export still available after clear")
+        val exportedRun = File(root, "export-run.txt").readText()
+        check(exportedRun.contains("SubtitleLite 运行日志导出") && !exportedRun.contains(activeKey) &&
+            !exportedRun.contains("ACTIVE-ONLY"), "run export never contains transcript identifiers/content")
+
+        expect(1, store.recover(), "active checkpoint recovers after saved clear")
+        check(!active.exists() && !staged.exists(), "recover consumes active and its own stale tmp")
+        check(unrelated.isFile, "recover leaves unrelated files")
+        val recovered = File(transcriptsDir, "session-$activeKey.txt")
+        val recoveredText = store.read(recovered)
+        check(recovered.isFile && recoveredText.contains("异常结束") && recoveredText.contains("Active-only-caption") &&
+            recoveredText.contains("ACTIVE-ONLY-TRANSLATION"), "active content survives and is marked abnormal")
+        check(!recoveredText.contains(secret), "cleared saved record does not leak into recovered active")
+
+        val sessionExport = File(root, "export-session.txt")
+        expect(SnapshotOutcome.OK, store.snapshot(store.list().single(), sessionExport), "recovered session snapshots")
+        val exportedSession = sessionExport.readText()
+        check(exportedSession.contains("Active-only-caption") && !exportedSession.contains("run.only") &&
+            !exportedSession.contains("SubtitleLite 运行日志导出"), "session export contains only its own transcript")
+    }
+}
+
+private fun beforeContentEquals(expected: ByteArray, file: File): Boolean =
+    expected.contentEquals(file.readBytes())
+
+private fun recordExportAndLimitTests() {
+    test("A3-REC-03 导出令牌/快照独立且可清理；日志汇总与单文件导出有界") {
+        val root = recordsTemp("a3rec-export-")
+        val pending = PendingExport.create("report.txt")
+        check(pending != null, "pending export created")
+        expect(pending, PendingExport.restore(pending!!.token, pending.suggestedName), "state round-trip")
+        check(PendingExport.create("report.txt")!!.token != pending.token, "every export gets a unique token")
+        for ((token, name) in listOf(
+            "../escape" to "ok.txt", pending.token to "../escape.txt", pending.token to "a\\b.txt",
+            pending.token to "a:b.txt", pending.token to "a\nb.txt", pending.token to "", pending.token to ".."
+        )) check(PendingExport.restore(token, name) == null, "unsafe pending export rejected: $token / $name")
+        check(RecordExportFiles.path(File(root, "exports"), "../escape") == null, "traversal token has no path")
+
+        val now = 1_700_000_000_000L
+        val snapshots = RecordExportFiles.directory(root)
+        check(snapshots.mkdirs(), "snapshot directory created")
+        val old = RecordExportFiles.path(snapshots, pending.token)!!
+        old.writeText("old", Charsets.UTF_8)
+        old.setLastModified(now - 2L * 24L * 60L * 60L * 1000L)
+        val recent = PendingExport.create("recent.txt")!!
+        val recentFile = RecordExportFiles.path(snapshots, recent.token)!!
+        recentFile.writeText("recent", Charsets.UTF_8)
+        recentFile.setLastModified(now - 1_000L)
+        val unrelated = File(snapshots, "notes.txt").apply { writeText("keep", Charsets.UTF_8) }
+        unrelated.setLastModified(now - 3L * 24L * 60L * 60L * 1000L)
+        expect(1, RecordExportFiles.cleanupStale(snapshots, now), "only stale UUID snapshots cleaned")
+        check(!old.exists() && recentFile.isFile && unrelated.isFile, "live and unrelated files preserved")
+        check(RecordExportFiles.delete(snapshots, recent.token) && !recentFile.exists(), "own snapshot deleted after result")
+        check(!RecordExportFiles.delete(snapshots, "../escape"), "invalid token never deletes")
+
+        var tick = now
+        val logs = RotatingLogStore(File(root, "run_logs"), 600, 5) { tick += 1000L; tick }
+        for (i in 0..99) check(logs.append("INFO", "tick", "i=$i"), "tick $i")
+        val combined = File(root, "run-combined.txt")
+        expect(SnapshotOutcome.OK, logs.snapshotAllForExport(combined, maxChars = 180), "aggregate log snapshot")
+        val combinedText = combined.readText(Charsets.UTF_8)
+        check(combinedText.contains("SubtitleLite 运行日志导出") && combinedText.contains("===== run.log"), "aggregate header/current present")
+        check(combinedText.length < 1_000, "aggregate snapshot text bounded by requested body limit: ${combinedText.length}")
+        check(combinedText.contains("i=99") && !combinedText.contains("i=0\n"), "newest metadata retained, oldest truncated")
+        val occupiedAggregate = File(root, "existing-aggregate.txt").apply { writeText("KEEP-AGGREGATE", Charsets.UTF_8) }
+        expect(SnapshotOutcome.FAILED, logs.snapshotAllForExport(occupiedAggregate), "existing aggregate destination refused")
+        expect("KEEP-AGGREGATE", occupiedAggregate.readText(Charsets.UTF_8), "existing aggregate destination preserved")
+        expect(SnapshotOutcome.FAILED, logs.snapshot(logs.files().first(), occupiedAggregate), "existing single-log destination refused")
+        expect("KEEP-AGGREGATE", occupiedAggregate.readText(Charsets.UTF_8), "existing single-log destination preserved")
+        val singleTooLarge = File(root, "single-too-large.txt")
+        expect(SnapshotOutcome.TOO_LARGE, logs.snapshot(logs.files().first(), singleTooLarge, maxBytes = 64), "single-log limit")
+        check(!singleTooLarge.exists(), "oversize single-log snapshot removed")
+        val single = File(root, "single-log.txt")
+        expect(SnapshotOutcome.OK, logs.snapshot(logs.files().first(), single, maxBytes = 1_048_576), "single log snapshot")
+        expect(logs.read(logs.files().first()), single.readText(Charsets.UTF_8), "single-log export matches only that file")
+        expect(SnapshotOutcome.FAILED, logs.snapshotAllForExport(File(root, "bad-limit.txt"), maxChars = 0), "zero export limit refused")
+
+        val badDir = File(root, "bad_run_logs")
+        check(badDir.mkdirs(), "bad log dir")
+        File(badDir, "run.log").writeBytes(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x41))
+        val badLogs = RotatingLogStore(badDir, 600, 5) { now }
+        val corruptPreview = badLogs.read(File(badDir, "run.log"))
+        check(corruptPreview.contains("异常") && !corruptPreview.contains("A"), "corrupt log degrades without dumping bytes")
+        val corruptSnapshot = File(root, "corrupt-log.txt")
+        expect(SnapshotOutcome.INVALID, badLogs.snapshot(File(badDir, "run.log"), corruptSnapshot), "corrupt log export refused")
+        check(!corruptSnapshot.exists(), "corrupt log leaves no snapshot")
+    }
+}
+
+private fun recordRecoveryAndLockTests() {
+    test("A3-REC-04 恢复保持超大/非法检查点原位，记录页与采集实例按目录共享锁") {
+        val root = recordsTemp("a3rec-recover-")
+        val dir = File(root, "transcripts")
+        check(dir.mkdirs(), "recovery fixture directory")
+        val store = TranscriptStore(dir, 5)
+        check(TranscriptStore.lockFor(dir) === TranscriptStore.lockFor(File(dir.absolutePath)), "same directory shares one lock")
+        check(TranscriptStore.lockFor(dir) !== TranscriptStore.lockFor(File(root, "other-transcripts")), "different directories use different locks")
+
+        val bigKey = TranscriptStore.token(1_700_000_000_000L, 11L)
+        val big = File(dir, "active-$bigKey.txt")
+        val header = "SubtitleLite 字幕会话记录（UTF-8）\n记录状态: 进行中\n----\n"
+        big.writeBytes((header + "x".repeat(RecordContent.MAX_RECOVERY_BYTES + 32)).toByteArray(Charsets.UTF_8))
+        val bigSize = big.length()
+        val invalidKey = TranscriptStore.token(1_700_000_000_001L, 12L)
+        val invalid = File(dir, "active-$invalidKey.txt")
+        invalid.writeBytes(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00))
+        val invalidBytes = invalid.readBytes()
+        val malformedKey = TranscriptStore.token(1_700_000_000_002L, 13L)
+        val malformed = File(dir, "active-$malformedKey.txt")
+        malformed.writeText("NOT-A-GENERATED-RECORD", Charsets.UTF_8)
+
+        expect(0, store.recover(), "no corrupt/oversized checkpoint promoted")
+        check(big.isFile && big.length() == bigSize, "oversized active kept byte length")
+        check(invalid.isFile && invalidBytes.contentEquals(invalid.readBytes()), "invalid UTF-8 active kept untouched")
+        check(malformed.isFile && malformed.readText() == "NOT-A-GENERATED-RECORD", "unknown nonblank active kept for manual recovery")
+        check(store.list().isEmpty(), "no completed junk records exposed")
+        for (key in listOf(bigKey, invalidKey, malformedKey)) {
+            check(!File(dir, "session-$key.txt").exists(), "no promoted target for $key")
+        }
+    }
+}
+
+private fun recordLogFailureTests() {
+    test("A3-REC-05 日志轮转受阻或单条记录过大时拒绝追加，单文件上限不越界") {
+        val root = recordsTemp("a3rec-loglimit-")
+        val dir = File(root, "run_logs")
+        check(dir.mkdirs(), "log fixture directory")
+        val blocker = File(dir, "run.log.1").apply {
+            mkdirs()
+            File(this, "keep").writeText("occupied", Charsets.UTF_8)
+        }
+        var tick = 1_700_000_000_000L
+        val logs = RotatingLogStore(dir, maxBytes = 600, maxFiles = 5) { tick += 1000L; tick }
+        var refused = false
+        for (i in 0..100) {
+            if (!logs.append("INFO", "tick", "i=$i")) {
+                refused = true
+                break
+            }
+        }
+        check(refused, "blocked rotation eventually refuses append instead of exceeding maxBytes")
+        val current = File(dir, "run.log")
+        check(current.isFile && current.length() in 1L..600L, "current file stays within limit: ${current.length()}")
+        val before = current.readBytes()
+        check(!logs.append("INFO", "tick", "i=after-denied"), "further append still refused while rotation is blocked")
+        check(before.contentEquals(current.readBytes()), "refused append leaves the file byte-identical")
+        check(blocker.isDirectory, "rotation blocker directory untouched")
+        check(File(blocker, "keep").readText() == "occupied", "blocker contents untouched")
+        expect(listOf("run.log"), logs.files().map { it.name }, "only real current log file is listed")
+
+        val smallDir = File(root, "small_logs")
+        check(smallDir.mkdirs(), "small log fixture directory")
+        val small = RotatingLogStore(smallDir, maxBytes = 256, maxFiles = 3) { tick += 1000L; tick }
+        val detail = (1..12).joinToString(" ") { "a$it=" + "x".repeat(20) }
+        check(!small.append("INFO", "long.event", detail), "one record larger than maxBytes is refused")
+        check(!File(smallDir, "run.log").exists() && small.files().isEmpty(), "oversize record creates no log file")
+    }
+}
+
+private fun recordRecoveryLimitTests() {
+    test("A3-REC-06 4 MiB 恢复上限覆盖合法 200 段原文/译文上限量级") {
+        expect(4 * 1024 * 1024, RecordContent.MAX_RECOVERY_BYTES, "recovery limit raised to 4 MiB")
+        val dir = File(recordsTemp("a3rec-recover-limit-"), "transcripts")
+        check(dir.mkdirs(), "legal-limit fixture directory")
+        val key = TranscriptStore.token(1_700_000_000_100L, 21L)
+        val active = File(dir, "active-$key.txt")
+        // 200 段 × 原文/译文 × 2000 UTF-16 单元 = 800,000 个 BMP 中文字符；UTF-8 为 2,400,000 字节。
+        val header = "SubtitleLite 字幕会话记录（UTF-8）\n" +
+            "记录状态: 进行中（尚未正常关闭；异常退出后可由本机恢复）\n会话编号: $key\n----\n"
+        active.writeText(header + "汉".repeat(800_000), Charsets.UTF_8)
+        val checkpointBytes = active.length()
+        check(checkpointBytes > 2L * 1024 * 1024 && checkpointBytes <= RecordContent.MAX_RECOVERY_BYTES.toLong(),
+            "legal maximum exceeds old 2 MiB but fits 4 MiB: $checkpointBytes bytes")
+        val store = TranscriptStore(dir, 5) { 3_000L }
+        expect(1, store.recover(), "legal maximum checkpoint recovered")
+        check(!active.exists(), "recovered active consumed")
+        val saved = File(dir, "session-$key.txt")
+        check(saved.isFile, "recovered completed record exists")
+        val preview = store.read(saved)
+        check(preview.contains("异常结束") && preview.startsWith("SubtitleLite 字幕会话记录（UTF-8）"),
+            "recovered record marked abnormal with valid header")
+    }
+}
+
 fun main() {
     formattingTests()
     historyCoreTests()
     capacityAndLifecycleTests()
     draftStreamingTests()
     repairV101Tests()
+    recordReadBoundTests()
+    recordIsolationTests()
+    recordExportAndLimitTests()
+    recordRecoveryAndLockTests()
+    recordLogFailureTests()
+    recordRecoveryLimitTests()
     finishTests("caption-logic")
 }

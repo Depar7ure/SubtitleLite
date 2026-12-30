@@ -33,8 +33,8 @@ internal object OverlayFonts {
         return loaded
     }
 
-    fun resolve(context: Context, key: String, italic: Boolean = false): Typeface {
-        val base = typeface(context, key) ?: Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    fun resolve(context: Context, key: String, italic: Boolean = false, regular: Boolean = false): Typeface {
+        val base = typeface(context, key) ?: Typeface.create(if (regular) "sans-serif" else "sans-serif-medium", Typeface.NORMAL)
         return if (italic) Typeface.create(base, Typeface.ITALIC) else base
     }
 

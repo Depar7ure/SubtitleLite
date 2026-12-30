@@ -8,7 +8,7 @@ SubtitleLite 自有项目代码按根目录 `LICENSE` 的 **MIT + NO CLAUDE Lice
 | Rust standard library 1.99.1 | 原生核心 | MIT OR Apache-2.0；见 `LICENSES/Rust-COPYRIGHT`、`LICENSES/Rust-LICENSE-MIT`、`LICENSES/Apache-2.0.txt`。 |
 | Sherpa-ONNX 1.13.8 | 流式/离线 ONNX 推理 C API | Apache License 2.0；见 `LICENSES/Sherpa-ONNX-LICENSE.txt`。 |
 | ONNX Runtime 1.28.2 | 模型推理后端 | MIT；随附声明与第三方公告见 `LICENSES/ONNX-Runtime-1.28.2-LICENSE.txt`、`LICENSES/ONNX-Runtime-1.28.2-ThirdPartyNotices.txt`。 |
-| llama.cpp（提交 `7b92360` 所对应的 1.2.0-dev 源码） | PLaMo CPU 推理 | MIT；见 `LICENSES/llama.cpp-LICENSE.txt`。 |
+| llama.cpp（[固定提交 `7b923e6`](https://github.com/ggml-org/llama.cpp/commit/7b923e60af99239b876f33c192b736623ab573cf)） | PLaMo CPU 推理 | MIT；见 `LICENSES/llama.cpp-LICENSE.txt`。 |
 | Android NDK r30 notices | 原生编译/运行时声明 | 见 `LICENSES/NDK-NOTICE.toolchain.txt`。 |
 | Zipformer bilingual zh-en streaming model + Silero VAD | 流式识别/VAD；固定 `SubtitleLite-M2-models.zip` 作为 v1.0.0 Release 资产单独提供，不嵌入 APK 或 Git 仓库 | 见 `M2Models.md`、`LICENSES/Apache-2.0.txt` 与 Silero MIT 声明；ZIP 字节未改，上游署名与许可见模型声明附件。 |
 | PLaMo 3 Translate 0.8B GGUF | 本地翻译；不随 APK、Git 仓库或 Release 再分发 | PLaMo Community License；见 `PLAMOModel.md`、`LICENSES/PLaMo-Community-License-en.txt`。**Built with PLaMo.** |

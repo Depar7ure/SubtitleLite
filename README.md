@@ -1,106 +1,110 @@
 # SubtitleLite
 
-**v1.0.1rc1 · 公开测试候选 · Android 流式字幕与翻译**
+**给正在播放的声音加字幕。** 在 Android 手机上看视频、听课程时，SubtitleLite 能把其他应用允许采集的中英文语音转成文字，悬浮在播放器上方。听漏一句，可以展开回看，不必退出播放器。识别在手机上完成；装好翻译模型后，中英互译也可以离线运行。
 
-无 Root 的 Android 跨应用播放音频字幕程序。程序捕获其他应用允许采集的播放音频，在本地做中英流式识别，并通过悬浮窗显示原文、可修订预译和正式译文。默认本地翻译，也可在单独授权后使用云端翻译。
+**[下载 v1.1.0 正式版 APK](https://github.com/Depar7ure/SubtitleLite/releases/download/v1.1.0/SubtitleLite-1.1.0.apk)** · [更新说明与源码](https://github.com/Depar7ure/SubtitleLite/releases/tag/v1.1.0) · [SHA-256 校验](https://github.com/Depar7ure/SubtitleLite/releases/download/v1.1.0/SubtitleLite-1.1.0-checksums.txt)
 
-> **Built with PLaMo.** 本地翻译可选 Preferred Networks 的 PLaMo 3 Translate 0.8B；推理用 llama.cpp 在手机 CPU 上运行，不依赖 PC。
+Android 10 及以上 · 64 位 ARM（`arm64-v8a`）· 无需 Root · 无需电脑常驻
 
-最新公开测试版：[v1.0.1rc1](https://github.com/Depar7ure/SubtitleLite/releases/tag/v1.0.1rc1)（Pre-release）。稳定版：[v1.0.0](https://github.com/Depar7ure/SubtitleLite/releases/tag/v1.0.0)。更早的 [v0.1.0rc2](https://github.com/Depar7ure/SubtitleLite/releases/tag/v0.1.0rc2) 与 [v0.1.0rc1](https://github.com/Depar7ure/SubtitleLite/releases/tag/v0.1.0rc1) 保留为历史预发布版本；测试版的真机、模型与性能结论只属于各自版本。v1.0.1rc1 尚未在真机或模拟器安装验证，边界见下文。
+> **第一次用？** APK 包含推理引擎，不含模型。安装后先到「模型中心」下载 **M2 中英流式识别**，再选「仅原文」试播。这样只需下载约 **222.52 MiB**，不需要 API 密钥。
 
-## 下载
+## 实时字幕与回看
 
-最新测试版 [v1.0.1rc1](https://github.com/Depar7ure/SubtitleLite/releases/tag/v1.0.1rc1) 的 Release 页面提供：
+| 实时字幕 | 回看本次会话 |
+| :--- | :--- |
+| <img src="image/overlay/word.png" alt="首词出现时只有一条窄字幕" width="240"><br><br><img src="image/overlay/compact.png" alt="两行英文与两行中文分组显示，每行各有半透明底色" width="420"> | <img src="image/overlay/expanded.png" alt="深色面板显示两组双语字幕，当前句高亮，上一句淡显" width="420"> |
+| 只有原文时不留译文空行。译文到达后再增高，句末换行，长句尽量不拆英文单词。 | 点 `⇅` 展开，向前翻阅时新句不抢位置。点选旧句再收起，从那句开头横滑阅读；点 `↩` 回到实时。 |
 
-- `SubtitleLite-1.0.1rc1.apk` — arm64-v8a / Android 10+（API 29+）/ target 37，`versionCode=11`、`versionName=1.0.1rc1`，发布密钥签名、非可调试构建。
-- `SubtitleLite-1.0.1rc1-source.zip` — 与 `v1.0.1rc1` 标签对应的源码快照（不含模型权重、签名凭据、内部规划记录）。
-- `SubtitleLite-1.0.1rc1-checksums.txt` — 上述发布资产的 SHA-256 清单。
+截图来自 Android 17（API 37）模拟器上的同源悬浮窗组件，使用示例字幕。单行是默认 19 sp；双语图使用「字幕样式 → 套用轻透白字」，原文和译文均为 16 sp。
 
-模型包未在 rc1 附件中重复上传，继续使用 [v1.0.0 Release](https://github.com/Depar7ure/SubtitleLite/releases/tag/v1.0.0) 的同名附件：
+- **少挡画面。** 高度滑杆设置的是上限，不会把短句撑到半屏。常规模式用深底，在浅色画面上更容易读；「字幕样式」中可分别设原译字体、14–28 sp 字号和颜色。
+- **随时切换。** 点 `⇄` 隐藏或显示译文，不会中断翻译。只想识别、不想运行翻译模型或发请求，请在开始前选「仅原文」。
+- **方便移动。** 默认长按字幕条或展开标题拖动。也可选「悬浮按钮」，点 `◬` / `◯` 在固定和移动间切换。键面为 32×24 dp 圆角矩形，触摸范围为 48×48 dp。约 7 秒无新字幕时，底板淡出并让出触摸，`⇅` 仍可打开历史。
 
-- `SubtitleLite-M2-models.zip` — 固定 M2 中英流式识别 Zipformer + Silero VAD 模型包（200,078,837 字节），供应用首页“导入识别模型 ZIP”原样选择，**先安装此包**。详见 [M2Models.md](M2Models.md)。
-- `SubtitleLite-SenseVoiceSmall-int8.zip` — 可选句末精修 SenseVoiceSmall int8（239,549,959 字节），在精修模型导入入口原样选择；不使用精修可保持关闭。其上游许可与下载/复现注意事项见 [FinalModel.md](FinalModel.md)。
-- `SubtitleLite-1.0.0-MODELS-AND-LICENSES.md` 与许可原文附件 — 模型来源、署名、完整许可和注意事项。
+## 第一次使用
 
-v1.0.1rc1 未更换识别/翻译模型或模型 ZIP，不需要重新下载模型。`v1.0.0` 的 APK、源码与校验文件仍可继续下载；正式版附件不被 rc1 覆盖。模型来源与许可公告还可见仓库中的 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+1. **安装应用和识别模型。** 打开「模型中心 · 下载或导入」，下载 M2，或选择下表中的原始 ZIP。模型下载只在点按后发起；校验通过才会安装。手动导入时不要解压或重新打包。
+2. **选字幕模式。** 「仅原文」只做识别；「本地翻译」需要 PLaMo，缺少模型时仍显示原文；「云端翻译」需配置服务并确认授权。句末精修独立可选，下载后不会自动开启。
+3. **开始字幕。** 如需跨应用显示，先开启「悬浮字幕」并允许显示在其他应用上层。点「开始字幕」，按系统提示授权录音、通知和本次投屏。跨应用采集时选择「整个屏幕」，切回播放器并保持亮屏。只在应用内看字幕可以不开悬浮窗。
+4. **结束与导出。** 点首页或通知栏的「停止采集」。有定稿的会话可在「会话记录」查看、导出为 UTF-8 文本或删除。应用保留最近 5 份已完成会话，每份只含结束时缓存的最近 200 段。长节目可能缺少较早的内容。
 
-模型权重不嵌入 APK 或源码。固定模型 ZIP 必须原样复制到手机，不要解压重压或改动；应用安装器会验证固定哈希与清单。固定 ZIP 不额外包含许可证文件，模型来源、署名、完整许可和注意事项随 ZIP 外附件及仓库文档提供。SenseVoice 的镜像/上游许可标注不一致，详情与权利提示务必阅读 [FinalModel.md](FinalModel.md)。
+| 你要做什么 | 需要的模型 | 单项下载量 | 手动获取与说明 |
+| :--- | :--- | ---: | :--- |
+| 实时中英文原文，所有模式必需 | M2：Zipformer int8 + Silero VAD | 190.81 MiB | [原始 ZIP](https://github.com/Depar7ure/SubtitleLite/releases/download/v1.0.0/SubtitleLite-M2-models.zip) · [校验与许可](M2Models.md) |
+| 在手机上中英互译 | PLaMo 3 Translate 0.8B，Q4_K_M | 546.58 MiB | [ModelScope 原件](https://modelscope.cn/models/pfnet/plamo-3-translate-0.8b-GGUF) · [GGUF 文件名与校验](PLAMOModel.md) |
+| 在停顿后再识别一遍整句，可选 | SenseVoiceSmall int8 | 228.45 MiB | [原始 ZIP](https://github.com/Depar7ure/SubtitleLite/releases/download/v1.0.0/SubtitleLite-SenseVoiceSmall-int8.zip) · [许可注意事项](FinalModel.md) |
 
-## v1.0.0 功能
+**从旧版升级：** v1.1.0 的包名和发布证书未变，版本代码为 14。直接覆盖安装即可，不要先卸载。上表两份 ZIP 仍指向 v1.0.0，这是有意复用相同的模型，并非要安装旧版应用。升级后会尝试把旧模型移入应用私有的 `files/models/`，有冲突时不覆盖。建议保留模型原件并提前导出重要会话。
 
-- **首词立即预译、随词重译整句前缀**：Rust `DraftPlanner` 在首个有效识别词/字出现时立即送预译（首选等待0 ms、最少1词/字）；后续每次新增可译词，在同一自然句32源token短窗内把从窗口起点的完整前缀交给翻译，结果原位替换上一版，不拼接逐词碎片。追加文字期间在途旧前缀仍可先显示，再由新前缀覆盖；改词进入已译前缀才从段首清空重译。950 ms保留为内容不足候选兜底，超过32 token才滚下一窗。
-- **草稿与正式终译隔离**：`P`/`F` 带段号与修订，新增 `V` 累计预览、`Q` 云端草稿请求；草稿只进入 `CaptionLiveSnapshot.liveDraft`，不创建 200 条历史、不增加未读、不影响 48 项终译缓存。`F` 原位移交草稿到预览位，`R` 改文使失配译文失效，`D` 成功终译原子替换并清草稿，迟到 `V` 被拒绝。只有真实 `F` 建立历史，`D` 完成正式译文。
-- **授权默认收紧**：云端定稿授权不自动允许临时原文预译。设置页「允许云端预译未定稿片段」默认关闭，需独立确认并绑定预设、基础地址、模型、目标和时限；切换、改配置或撤销后失效。旧授权下路由不启动草稿发送；无本地模型又没有新授权时只保留 rc2 兼容的定稿翻译，不承诺实时预译。
-- **自适应悬浮窗**：无字输入保留近透明底板，目标宽 2085 px、高100 px、Alpha0.10；宽度受安全可用宽度限制（1264×2780 设备实测竖屏1264×100、横屏2085×100）。有字后按最新句原文/译文实际字体测量宽度增长，最大宽度内自动换行增高，Alpha提高为样式设置值（默认0.78）；竖屏主窗高≤695 px、横屏≤316 px。若换行超过高度上限，采用既有双行横向连续滚动保留全部文字。手动回看时锁定尺寸，回到实时后恢复自适应。展开历史列表仍为原2/5屏。
-- **连续横向阅读**：收起态支持句内任意位置与跨句连续横滚，原文/译文按各自溢出量比例联动；有界非循环，惯性使用 `OverScroller` 按显示帧刷新，抬手按停；手动回看不被新 `P/V/R/D/F` 拉回，到末端后向更新方向继续滑并于抬手恢复实时。稳定段键让 `P→F`、修订、宽度变化保持段内锚点，满200段淘汰后定位剩余最旧段并提示。
-- **保留 rc2 能力**：`CaptionFormatter` 仅对显示层做英文大小写规范；同会话双语历史最多200段、每段文本最多2000 UTF-16单元、停止即清空；事件队列优先级与溢出报告；默认长按拖动整个窗，固定/移动两态与独立圆键；展开列表、未读、7秒静默。应用不新增权限；字幕正文不写日志、通知、Intent、偏好或文件。
-- **调试与签名分离**：默认构建为发布签名且非可调试（无`--debug-mode`、`BuildConfig.DEBUG=false`、`SUBTITLE_DEBUG=0`）。仅显式 `-DebugBuild` 开启调试标记/日志/WAV入口；`-DebugSigning` 只切换调试签名。
+## 一句字幕是怎样生成的？
 
-## v1.0.0 已验证范围（历史记录）
+以听到 “Even with the curtains closed…” 为例。说话的人还没停顿，原文就可以逐步出现；译文根据后续内容改写。识别器判定一句结束后，才产生一条历史记录。**屏幕上的四行双语字幕，可能只对应一条记录。**
 
-- Kotlin 纯逻辑 **45 项通过**：caption 19（格式、时间线、历史容量/生命周期、授权路由、草稿/首词整句前缀）；overlay 26（手势、阅读、几何、连续滚动、自适应尺寸/Alpha上限）。
-- Rust 主机 **25 项通过**：原采音/翻译/事件队列回归及 `DraftPlanner` 9项（首词即时、增长前缀原位替换、在途前缀、回改、直接F、UTF-8、SSE累计、空结束包、取消/超限）。
-- Android API37 全量Kotlin编译通过；Android Rust条件元数据、Clippy `-D warnings`、rustfmt通过；完整 APK 构建、aapt2版本/权限核对、发布证书v3签名、`zipalign -c -P 16 4`与ELF 16 KiB对齐通过。
-- OPPO PKC110（Android17/API37，1264×2780，20sp）上通过 ADB 覆盖安装 rc3 候选版本证据：真实语音可触发首词立即预译/原句前缀重译（逻辑与设备可见前缀草稿）；自适应悬浮窗实测竖屏无字1264×100 Alpha0.10、有字830×217→1264×573 Alpha0.78、横屏无字2085×100 Alpha0.10、横屏有字1253×217 Alpha0.78；先前收起高度770×2584问题修复为真机770×185等。rc3 的设备测值来自 v1.0.0 同一功能源码的前一构建阶段。
-- **未完成/不宣称**：没有完成纲要要求的 30 分钟、100+自然句 T1–T5/U1–U3逐句实机时延/质量/资源验收，没有逐帧证明逐句≤2s目标或≤3s硬上限。首词立即只表示调度无650ms/凑词额外等待，不代表模型毫秒级；本地PLaMo单在途慢时仍可能跳中间版本。部署在特定手机/云端网络可能存在能力差异。API29/31等更多设备、真实云端SSE/限流/断网/额度及长时间内存未全部实测。
+| 环节 | 实现 | 从哪里读代码 |
+| :--- | :--- | :--- |
+| 取得播放音频 | Kotlin 前台服务通过 `MediaProjection` 和 `AudioPlaybackCapture` 获取允许捕获的单声道 PCM。Rust 将 48 kHz 输入滤波降至 16 kHz；16 kHz 输入直接使用。 | [CaptureService](app/src/main/kotlin/com/harness/subtitlelite/CaptureService.kt) · [采样转换](rust/src/capture.rs) |
+| 识别与断句 | Sherpa-ONNX 驱动流式 Zipformer。Silero VAD 判断语音活动，停顿策略影响何时收句；可选 SenseVoice 对整句做第二次识别。 | [流式识别](rust/src/streaming_asr.rs) · [句界策略](rust/src/boundary.rs) · [精修](rust/src/final_asr.rs) |
+| 先预译，再定稿 | 有可用预译路径时，首个有效词或字即可触发调度。后续按前缀重译并替换旧草稿，不把逐词译文拼起来。定稿译文按段号与修订号更新，迟到的草稿不能盖回去。 | [预译调度](rust/src/draft_planner.rs) · [终译与回退](rust/src/postprocess.rs) · [字幕历史](app/src/main/kotlin/com/harness/subtitlelite/CaptionHistory.kt) |
+| 排版与回看 | 首页和浮窗从同一帧快照选取原译文。实时条按实际字体宽度和 48 个半角格双重限行，中文约 24 字。用 `StaticLayout` 测量回退字体，按整行绘制。换行不触发额外翻译。 | [展示选择](app/src/main/kotlin/com/harness/subtitlelite/CaptionPresentation.kt) · [断行](app/src/main/kotlin/com/harness/subtitlelite/CaptionLineBreaker.kt) · [绘制](app/src/main/kotlin/com/harness/subtitlelite/CompactCaptionView.kt) |
 
-## 构建（Windows / PowerShell 7）
+## Lite 轻在哪里？
 
-需要 JDK21、Android SDK API37、Build Tools37.0.0、NDK r30、Rust1.99.1、`aarch64-linux-android`标准库、Kotlin2.3.21编译器及 Sherpa1.13.8 / ONNX Runtime1.28.2、固定 llama.cpp `7b923e6` 静态库。脚本不自动安装系统软件或下载依赖。
+**能省下的主要是可选模型的下载和推理开销。** v1.1.0 的签名 APK 为 **31.71 MiB**（33,252,888 字节），比 [v1.0.0](https://github.com/Depar7ure/SubtitleLite/releases/tag/v1.0.0) 增加 **160 KiB**，约 0.50%。三个原生库合计占 APK 的 **96.1%**，其中最大的单项是 ONNX Runtime。只看原文、不启用精修，首次下载就能比完整离线配置少 **775.03 MiB**。
+
+| 从零开始下载 | APK 加所需模型 | 运行时的区别 |
+| :--- | ---: | :--- |
+| 仅原文 | **222.52 MiB** | 不加载翻译模型，不发翻译请求 |
+| 离线双语 | **769.10 MiB** | 不开启句末二次识别 |
+| 离线双语 + 句末精修 | **997.55 MiB** | 三种模型都安装，额外使用 CPU 和内存 |
+
+以上按发布文件字节数相加，1 MiB = 1,048,576 字节。**下载量不等于安装后占用，也不等于运行内存。** 手动导入还要为原件、应用私有副本及临时文件留空间。手机容易发热时，建议先关闭精修；仍吃紧时改用「仅原文」。
+
+| 做法 | 具体限制与取舍 |
+| :--- | :--- |
+| 减少随包内容 | [构建脚本](_Scripts/Build-Test.ps1) 仅打包 `arm64-v8a`，Rust 按体积优化，链接时去掉未使用的节和符号。[llama.cpp 构建](_Scripts/Build-LocalRuntime.ps1) 关闭服务端、示例和命令行工具。代价是不提供 32 位和 x86 安装包。 |
+| 控制端侧推理 | [本地翻译桥](native/plamo_bridge.cpp) 使用量化模型、CPU 双线程和 512 token 上下文。预译最多同时执行 1 个请求，长句按输入预算分块。设备忙时，可能跳过中间草稿。 |
+| 限制积压 | [原生事件队列](rust/src/event_queue.rs) 最多 16 项，合并过时预览；[终译队列](rust/src/final_plan.rs) 最多等待 8 段，待精修音频按 4 MiB 预算管理。超预算时该段改用流式原文，队满会提示，不能保证每段都完成翻译。 |
+| 避免重复工作 | [模型检查](app/src/main/kotlin/com/harness/subtitlelite/ModelPack.kt) 在首页只检查文件结构和大小，使用前再在工作线程完整校验。[浮窗](app/src/main/kotlin/com/harness/subtitlelite/SubtitleOverlay.kt) 复用未变化的字幕快照与布局，不为每个字或每行创建系统窗口。 |
+
+这些是可从源码和发布包核对的限制。尚未在多款手机上完成相同音源、相同时长下的峰值内存、耗电、温升和端到端延迟对比，不能据此声称节电百分比或固定出字速度。
+
+## 权限、隐私与常见问题
+
+**为什么要求录音和投屏？** Android 通过这些权限开放播放音频捕获。应用只取允许采集的播放音频，不录麦克风或屏幕画面。正式包关闭调试 WAV 导出。前台通知提供停止入口，撤销投屏授权会结束采集。
+
+**为什么某些视频没有字幕？** 先确认 M2 已安装，再选「仅原文」播放一段允许采集的本地视频。如果应用内有字幕但播放器上方看不到，检查悬浮权限和播放器限制；如果只有特定内容无字幕，可能是播放器或系统禁止捕获。更换翻译模型无法解决无音频输入的问题。
+
+**什么时候会联网？** 下载模型、测试云端连接或使用已授权的云端翻译时会联网。本地识别和本地翻译装好模型后可离线使用。云端默认只发送定稿文字，不上传音频；另行开启「允许云端预译未定稿片段」后，临时文字也可能被重复发送。第三方服务可能留存文本或计费。仅隐藏译文不等于撤销授权。
+
+**能识别日语、俄语或德语吗？** 当前流式语音识别只支持中文和英语。本地翻译限中英互译；云端文本翻译还支持俄、德、日分别与中、英互译，不支持三者之间直接互译。自动源语言只判断中英文。[语言能力表](app/src/main/kotlin/com/harness/subtitlelite/LanguageCapabilities.kt)
+
+**哪些内容留在手机上？** 「会话记录」包含字幕正文和译文，保存在应用私有目录，导出前请留意隐私。「运行日志」只记录筛选后的诊断元数据，每份最多 1 MiB、最多 5 份。两者可以分别查看、导出和清除。[会话存储](app/src/main/kotlin/com/harness/subtitlelite/TranscriptStore.kt) · [日志策略](app/src/main/kotlin/com/harness/subtitlelite/RunLogStore.kt)
+
+## 构建与验证
+
+v1.1.0 已通过 Android API 37 全量 Kotlin 编译、**125 项 Kotlin 测试和 44 项 Rust 主机测试**。发布包已核对 v3 签名及 ZIP、ELF 的 16 KiB 对齐。同源悬浮组件在 API 37 模拟器、1080×2400、420 dpi 下，用 19 sp 显示首词时窗高为 64 px，即使把上限调至半屏也不变。[查看单行实测截图](image/overlay/word.png)。这些检查不代替真实音源和不同厂商设备的验收。
+
+<details>
+<summary>在 Windows 上运行测试和构建 APK</summary>
+
+使用 PowerShell 7。准备 JDK 21、Kotlin 2.3.21 编译器、Android SDK 37、Build Tools 37.0.0、NDK r30、Rust 1.99.1 及 `aarch64-linux-android` 标准库。主机测试还需要 `x86_64-pc-windows-gnu` 和 MinGW GCC。构建脚本使用本机现有工具，不自动安装依赖。
+
+原生依赖为 [Sherpa-ONNX 1.13.8 和 ONNX Runtime 1.28.2](_Scripts/Get-M2Runtime.py) 以及 [llama.cpp 固定提交](https://github.com/ggml-org/llama.cpp/tree/7b923e60af99239b876f33c192b736623ab573cf)。按 [构建脚本](_Scripts/Build-Test.ps1) 的参数准备依赖目录，包含 `android-ndk-r30/`、Rust Android sysroot、`sherpa/` 与 `mt-make/`。后者为 llama.cpp 的 ARM64 静态库输出。
 
 ```powershell
-$deps = '<deps-root>' # 包含 android-ndk-r30/、Rust sysroot、sherpa/、mt-make/
-pwsh -File .\_Scripts\Build-Test.ps1 -DepsRoot $deps -LlamaSource '<llama.cpp-source>'
-pwsh -File .\_Scripts\Test-Offline.ps1
+# 从仓库根目录执行。以下两个路径替换为本机实际目录。
+$deps = '<deps-root>'
+$llama = '<llama.cpp-source>'
+pwsh -NoProfile -File .\_Scripts\Test-Offline.ps1
+pwsh -NoProfile -File .\_Scripts\Build-Test.ps1 -DepsRoot $deps -LlamaSource $llama -DebugSigning
 ```
 
-`Build-Test.ps1` 默认 `VersionName=1.0.1rc1`、`VersionCode=11`，默认发布密钥签名并做16KiB对齐检查。`-DebugBuild` 只开启可调试行为，`-DebugSigning` 只改用调试密钥，两者独立。默认签名凭据在仓库外，不进入源码/Release；签名密钥、口令与凭据不得公开。模型生成/核验脚本：
+`-DebugSigning` 仅使用本机调试签名，不能覆盖安装官方签名版。`-DebugBuild` 才会开启调试行为。默认构建需要另行配置自己的发布签名，仓库不提供签名凭据或模型权重。测试代码见 [Kotlin 测试](tests/kotlin/) 和 [Rust 模块](rust/src/)。
 
-```powershell
-python .\_Scripts\Get-M2Models.py --verify-only
-python .\_Scripts\Get-FinalModel.py --verify-only
-```
+</details>
 
-上述脚本仅用标准库，从固定提交/固定摘要校验；详细来源与许可见 `M2Models.md`、`FinalModel.md`、`PLAMOModel.md` 和 `LICENSES/`。
+## 许可与致谢
 
-## v1.0.1rc1 功能（公开测试候选）
+项目自有代码采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，包含特定排除和下游传递条款，并非 Non-Commercial 许可。第三方库和模型适用各自许可，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。SenseVoice 模型的上游和镜像许可标注不一致，商用或再分发前请核实[适用条款](FinalModel.md)。
 
-v1.0.1rc1 是 v1.0.0 之后的公开测试候选，汇总 Alpha1 的稳定化修复与 Alpha2 的增量功能。它**未更换 ASR/翻译模型**：ASR 仍为中英流式识别，本地 PLaMo 仍只允许中英互译，外语翻译仅指云端文本翻译。
-
-### 原文、预译与终译展示
-
-- **纯原文入口**：首页提供仅原文 / 本地翻译 / 云端翻译三选一；纯原文模式只显示单行原文，不占译文空行、不启动翻译或预译。选择仍走既有授权确认流程，不自动恢复已撤销的云端授权。
-- **首页与收起窗统一实时展示**：两者共用只读 `CaptionDisplaySelector`，当前临时原文只配当前草稿译文，上句终译单独标注；优先级为 `D > 当前正式流 T > 有效草稿 V > 等待`。同文 `T` 仍视为正式来源，迟到或旧 `V` 不回滚 `T/D`，`R` 改写后按 UTF-8 覆盖区间保留或清除失配预览，失败终态不被迟到 `D` 复活。
-- **预译生命周期与终译排队**：预译段按识别流 ID/修订及过期水位管理，空端点/最终化后不复用旧 ID；本地失败、空输出、超时均释放名额并受控退避；请求级截止可取消真实云端草稿传输。正式终译改为有界 FIFO（等待容量 8 段）与唯一执行者，不再被新句覆盖或取消上一段；成功完整结果才写缓存并发布 `D`，队满、失败、超时有显式原因；精修 PCM 队列超预算段降级为流式原文终译而非截断音频。
-- **长段与模板预算**：预译按完整词界在 32 源 token 短窗内累计前缀重译；本地终译按真实模板 token 计数、安全边界分块、单块步数/时间与父段总预算控制，结构化区分正常结束、步数耗尽、超时、输入超限、解码失败和取消；残文不作为完整译文或写入缓存。
-
-### 可调悬浮字幕
-
-- **原文/译文热切换**：运行时“显示译文（仅影响显示）”开关只改变会话展示，不暂停或取消翻译、不改授权/路由、不清除 T/V/D、不增加历史版本；切回可立即看到最新状态与译文。新会话默认显示沿用样式设置，旋转/重建由同一会话历史保持。
-- **独立原文/译文样式**：字体文件（TTF/OTF）、14–28sp 字号与文字颜色分开设置；字体经系统文档选择器导入至应用私有目录并先校验后原子替换，失败保留旧字体。浮窗宽高上限可调 50–100%，默认 100% 为旧版推荐值，仍受安全区/自适应/回看锁定策略约束；旧版字号等偏好自动兼容。
-- **Material You 与可选 Liquid Glass**：API 31+ 默认读取系统动态色资源（由系统根据壁纸生成色板），API 29/30 或品牌色模式回退内置浅/深色；各页面共用色板角色。可选 Liquid Glass 只是轻量半透明渐变、细描边与大圆角拟态，不做真实模糊，默认关闭；文字颜色按对比度校正。
-- **保留并改进悬浮阅读**：保留自适应宽高、原文/译文双行连续横向滚动、句内/跨句回看、惯性/按停、静默放大入口；回看/展开/移动等控制块与主窗分离为独立窗口，使用统一圆角与共享透明度，避让安全区并支持窄屏换行降级。
-
-### 分句策略、语言与用户记录
-
-- **句界档位（默认行为不变）**：Rust `boundary.rs` 把 VAD 尾窗倒计时提取为可重放的 `BoundaryGate` 并定义档位。默认“保守”与 Alpha1 参数相同（Silero VAD 尾静音 0.50 s + 7,680 样本尾窗，名义约 0.98 s）；设置中可选“均衡”（0.34 s + 0.30 s，约 0.64 s）或“灵敏”（0.26 s + 0.24 s，约 0.50 s），只调整 Silero VAD 尾静音与尾窗，不改 ASR/翻译模型、不改识别器 endpoint、不按字符数拆句。档位只对下一次开始的会话生效。**实验档位尚未经过真实音频与盲测，默认未改动，不宣称断句准确率已提升。**
-- **语言能力与路由**：Kotlin `LanguageCapabilities.kt` / Rust `translation.rs` 统一语言码与方向。本地仅 `{ZH,EN}` 双向；云端支持中英互译，以及 RU/DE/JA 各自与 ZH/EN 的双向共 14 个有序方向，不支持 RU/DE/JA 彼此互译。未知码、同语言、未登记方向、本地越界等在设置、加载、JNI、协议与云端传输各层拒绝或 fail-closed。自动源只区分中英文字符，俄/德/日作为源语言需显式选择；`C/Q` 线协议携带显式 `source+target`，云端系统提示与 Rust 缓存键包含完整方向，云预译授权升级到 `draft-v2` 并绑定源/目标（旧预译授权不自动沿用）。**ASR 仍只有中英模型，不识别俄/德/日语音频；真实云端服务与模型能力未验证。**
-- **普通用户日志**：白名单脱敏的元数据经 `RunLogStore` 写入应用私有目录，单文件上限 1 MiB，当前 + 4 个归档共 5 个文件轮转；`LogsActivity` 可列表、查看、导出（系统创建文档）和确认清空。默认不记录字幕正文、音频、密钥、URL 或自由文本异常消息，与调试内存日志分离。
-- **字幕会话 TXT**：`TranscriptStore` 只保存有字幕的成功会话，UTF-8 内容含会话时间/方式/方向、原文、译文或未完成/缺译/失败状态；采用临时文件 + `fd.sync` + 原子改名，最多保留最近 5 份完成记录，活动会话最多每秒检查点一次且不占五份名额；正常关闭先取快照再清历史，同 key 并发/重复关闭幂等，启动时把残留活动检查点标记“异常结束”恢复。日志与会话记录分别查看、导出、删除/清空。真实 Android 文件系统/强杀恢复未设备验证。
-- **兼容与权限**：保留自适应悬浮窗、200 段会话双语历史、连续滚动与回看、受保护事件队列、首词预译与显示层英文大小写规范等既有能力；仍为 `com.harness.subtitlelite`、arm64-v8a、minSdk 29 / target 37，沿用 7 项权限，无新增权限，发布证书与 v1.0.0 相同。
-
-## v1.0.1rc1 验证与限制
-
-- **离线验证（2026-12-26）**：Android API37 全量 Kotlin 应用编译通过；Kotlin caption **24** + overlay **28** + compatibility probe **5** + alpha2-logic **19**（合计 **76**）全部通过；Rust 主机 **44** 项全部通过。
-- **候选包核对**：`SubtitleLite-1.0.1rc1.apk` 为 33,187,352 字节；`aapt2` 包名/版本/权限核对通过；`apksigner` 验证通过、V3 签名、单一签名者，发布证书 SHA-256 与 v1.0.0 相同；`zipalign -c -P 16 -v 4` 通过；三个原生库的 ELF `LOAD` 对齐均为 `0x4000`。APK 的 SHA-256 为 `6de6f784cfeab7250f3e946f3952463922c06cc4be45b42847e0a7645b902483`；正式资产哈希以 Release 的 `SubtitleLite-1.0.1rc1-checksums.txt` 为准。
-- **尚未验证（不计作通过）**：未在真机或模拟器安装/运行；未做悬浮窗渲染、字体选择器/字体渲染、动态色/玻璃视觉、旋转/重建、触摸或性能/功耗/内存验收；未运行真实 MP3/真实 M2/SenseVoice/PLaMo/ASR P/F 事件，未做分句准确率、过切率或“高度近似”盲测；未发送真实云端请求，未测 RU/DE/JA 真实云翻译、费用/限流/授权撤销或外语音频端到端；未做 Android 强杀恢复、存储耗尽/权限拒绝与真实壁纸取色验证。默认句界与 Alpha1 等价，实验档位效果待实测。
-
-## 目录
-
-- `app/src/main/` — AndroidManifest、资源与 Kotlin 源码；纯逻辑模块含 `CaptionFormatter/CaptionEvents/CaptionHistory/OverlayReader/OverlayGeometry/OverlayGestures/CompactViewport/AdaptiveOverlayPolicy`，视图含 `CompactCaptionView`。
-- `rust/src/` — Rust采音、流式识别、可选精修、翻译调度、`event_queue.rs` 与 `draft_planner.rs`；`native/` — JNI/FFI桥。
-- `tests/kotlin/`、`tests/fixtures/` — 离线表驱动测试与 Rust/Kotlin 共用线协议样本。
-- `_Scripts/` — 版本固定的依赖/构建/模型校验脚本。
-- `LICENSES/` — 第三方许可与声明；模型另见文档。
-
-**许可证：** 项目自有代码按 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE) 发布：除许可定义的 Anthropic/Claude 相关 Excluded Party 外，适用 MIT 式使用、修改、分发和商业使用许可；具体排除与下游 notice/flow-down 条款以 LICENSE 原文为准，这不是 Non-Commercial 非商业限制。第三方库、模型分别保留各自许可，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+**Built with PLaMo.** 可选本地翻译使用 Preferred Networks 的 PLaMo 3 Translate 0.8B，适用 [PLaMo Community License](LICENSES/PLaMo-Community-License-en.txt)。

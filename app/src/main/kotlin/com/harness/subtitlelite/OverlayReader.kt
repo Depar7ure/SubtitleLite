@@ -17,7 +17,11 @@ internal data class OverlayReadState(
     val oldestSeq: Long?,
     val newestSeq: Long?,
     val liveDraft: CaptionDraft? = null,
-    /** 无当前可见文字时仍保留自适应底板：近透明、2085×100 目标并按安全区限幅。 */
+    /**
+     * 无当前可见文字时仍保留自适应底板：近透明、2085×100 目标并按安全区限幅。
+     * 有效会话（未关闭、未停止）在静默或尚无历史时都为 true，并由 onlyExpandButton 提供 ⇅ 入口；
+     * 已结束/停止的会话不置位，此时底板、触区与入口全部消失。
+     */
     val idleVisible: Boolean = false,
     /** 当前识别会话实际是否启用翻译；纯原文会话不保留译文行与等待状态。 */
     val translationEnabled: Boolean = true,
@@ -308,11 +312,9 @@ internal class OverlayReader(
                 return liveState(live, partialVisible, finalVisible, notice)
             }
         }
-        return if (live.size > 0) {
-            OverlayReadState(false, false, true, false, "", null, null, true, 0, notice,
-                listVersion(), entries.size, lastRead?.view?.oldestSeq, lastRead?.view?.newestSeq)
-                .copy(idleVisible = true)
-        } else OverlayReadState(false, false, false, false, "", null, null, true, 0, notice,
+        // 有效会话的静默边界：底板降到低透明并让出触摸，但独立 ⇅ 入口始终存在；
+        // 尚无历史/字幕时也给出入口，展开后由界面显示空态。closed/engineStopped 已在上面提前返回。
+        return OverlayReadState(false, false, true, false, "", null, null, true, 0, notice,
             listVersion(), entries.size, lastRead?.view?.oldestSeq, lastRead?.view?.newestSeq)
             .copy(idleVisible = true)
     }
